@@ -116,6 +116,11 @@ test:
 		$(ZWRT_SRCS) tests/test_zwrt_ft_sae.c \
 		-o $(BUILD_DIR)/tests/test_zwrt_ft_sae
 	$(BUILD_DIR)/tests/test_zwrt_ft_sae
+	# 9. Standard OpenWrt STA collection & reporting suite
+	$(CC) $(BASE_CFLAGS) -DZMESH_AGENT_MOD_ZWRT $(SAN_FLAGS) \
+		$(BASE_SRCS) tests/test_zwrt_stas.c \
+		-o $(BUILD_DIR)/tests/test_zwrt_stas
+	$(BUILD_DIR)/tests/test_zwrt_stas
 
 cross-aarch64:
 	@mkdir -p $(BUILD_DIR)/aarch64/su_full $(BUILD_DIR)/aarch64/su_nowsc
