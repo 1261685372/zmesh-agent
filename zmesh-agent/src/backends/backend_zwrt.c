@@ -30,6 +30,7 @@ struct zwrt_radio_cfg {
 	char    uci_name[24];
 	uint8_t band;        /* 0=2.4G, 1=5G, 2=6G */
 	uint8_t channel;
+	char    htmode[16];  /* raw UCI htmode value ("", i.e. absent == auto) */
 	uint16_t bw_mhz;
 	bool    disabled;
 };
@@ -247,6 +248,8 @@ static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 					r->channel = (uint8_t)atoi(rest);
 			} else if (strcmp(tok2, "htmode") == 0) {
 				r->bw_mhz = htmode_to_bw(rest);
+				(void)snprintf(r->htmode, sizeof(r->htmode),
+					       "%.15s", rest);
 			} else if (strcmp(tok2, "disabled") == 0) {
 				r->disabled = (strcmp(rest, "1") == 0);
 			}
@@ -886,6 +889,251 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 		return false;
 	(void)fwrite(g_out_buf, 1U, out_off, fp);
 	return fclose(fp) == 0;
+}
+
+static bool htmode_safe(const char *s)
+{
+	if (!s || !s[0])
+		return false;
+	for (; *s; ++s) {
+		char c = *s;
+		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		    (c >= '0' && c <= '9') || c == '-')
+			continue;
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Sandbox (root-prefix) counterpart of the live uci path for EXT_RADIO_CFG:
+ * rewrite the target wifi-device section in /etc/config/wireless in place.
+ * channel==0 removes the channel option; htmode NULL/"auto" removes htmode.
+ */
+static __attribute__((noinline)) bool rewrite_sandbox_radio_dev(
+	const char *uci_name, uint8_t mask, uint8_t channel, const char *htmode)
+{
+	char path[256];
+	FILE *fp;
+	char line[256];
+	size_t out_off = 0U;
+	bool in_target = false, wrote_ch = false, wrote_ht = false;
+	bool ht_remove = (!htmode || !htmode[0] || strcmp(htmode, "auto") == 0);
+
+	build_path(path, sizeof(path), "/etc/config/wireless");
+	fp = fopen(path, "r");
+	if (!fp)
+		return false;
+
+	g_out_buf[0] = '\0';
+	while (fgets(line, sizeof(line), fp)) {
+		char *p = line;
+		char tok1[32], tok2[32], rest[160];
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		tok1[0] = tok2[0] = rest[0] = '\0';
+		if (sscanf(p, "%31s %31s %159[^\n]", tok1, tok2, rest) >= 2 &&
+		    strcmp(tok1, "config") == 0) {
+			if (in_target) {
+				if ((mask & ZMESH_EXT_RCFG_HAS_CHANNEL) && !wrote_ch &&
+				    channel > 0U)
+					out_off += (size_t)snprintf(g_out_buf + out_off,
+								    sizeof(g_out_buf) - out_off,
+								    "\toption channel '%u'\n",
+								    (unsigned)channel);
+				if ((mask & ZMESH_EXT_RCFG_HAS_HTMODE) && !wrote_ht &&
+				    !ht_remove)
+					out_off += (size_t)snprintf(g_out_buf + out_off,
+								    sizeof(g_out_buf) - out_off,
+								    "\toption htmode '%s'\n",
+								    htmode);
+			}
+			in_target = false;
+			wrote_ch = wrote_ht = false;
+			strip_quotes(tok2);
+			strip_quotes(rest);
+			if (strcmp(tok2, "wifi-device") == 0 && rest[0] &&
+			    strcmp(rest, uci_name) == 0)
+				in_target = true;
+			if (out_off + strlen(line) + 1U < sizeof(g_out_buf))
+				out_off += (size_t)snprintf(g_out_buf + out_off,
+							    sizeof(g_out_buf) - out_off, "%s", line);
+			continue;
+		}
+		if (in_target && strcmp(tok1, "option") == 0) {
+			strip_quotes(tok2);
+			if (strcmp(tok2, "channel") == 0 &&
+			    (mask & ZMESH_EXT_RCFG_HAS_CHANNEL)) {
+				if (channel > 0U)
+					out_off += (size_t)snprintf(g_out_buf + out_off,
+								    sizeof(g_out_buf) - out_off,
+								    "\toption channel '%u'\n",
+								    (unsigned)channel);
+				wrote_ch = true;
+				continue;
+			}
+			if (strcmp(tok2, "htmode") == 0 &&
+			    (mask & ZMESH_EXT_RCFG_HAS_HTMODE)) {
+				if (!ht_remove)
+					out_off += (size_t)snprintf(g_out_buf + out_off,
+								    sizeof(g_out_buf) - out_off,
+								    "\toption htmode '%s'\n",
+								    htmode);
+				wrote_ht = true;
+				continue;
+			}
+		}
+		if (out_off + strlen(line) + 1U < sizeof(g_out_buf))
+			out_off += (size_t)snprintf(g_out_buf + out_off,
+						    sizeof(g_out_buf) - out_off, "%s", line);
+	}
+	if (in_target) {
+		if ((mask & ZMESH_EXT_RCFG_HAS_CHANNEL) && !wrote_ch && channel > 0U)
+			out_off += (size_t)snprintf(g_out_buf + out_off,
+						    sizeof(g_out_buf) - out_off,
+						    "\toption channel '%u'\n",
+						    (unsigned)channel);
+		if ((mask & ZMESH_EXT_RCFG_HAS_HTMODE) && !wrote_ht && !ht_remove)
+			out_off += (size_t)snprintf(g_out_buf + out_off,
+						    sizeof(g_out_buf) - out_off,
+						    "\toption htmode '%s'\n", htmode);
+	}
+	fclose(fp);
+
+	fp = fopen(path, "wb");
+	if (!fp)
+		return false;
+	(void)fwrite(g_out_buf, 1U, out_off, fp);
+	return fclose(fp) == 0;
+}
+
+/*
+ * EXT_RADIO_CFG backend: set/remove channel and htmode on the radio of the
+ * requested band. Idempotent: skips uci writes (and wifi reload) when the
+ * current config already matches the request.
+ */
+static __attribute__((noinline)) zmesh_err_t
+zwrt_apply_radio_cfg(const struct zmesh_ext_radio_cfg_msg *cfg,
+		     char *log_buf, size_t log_sz)
+{
+	size_t n_rad = 0U, n_if = 0U, i;
+	struct zwrt_radio_cfg *r = NULL;
+	bool ch_want_auto, ht_want_auto = false, ch_set = false, ht_set = false;
+	char key_buf[96], val_buf[16];
+
+	if (!cfg || cfg->band_bit > 2U)
+		return ZMESH_ERR_INVAL;
+
+	parse_wireless_uci(&n_rad, &n_if);
+	for (i = 0U; i < n_rad && i < ZMESH_MAX_RADIOS; ++i) {
+		if (g_radios[i].band == cfg->band_bit) {
+			r = &g_radios[i];
+			break;
+		}
+	}
+	if (!r || !r->uci_name[0]) {
+		if (log_buf && log_sz > 0U)
+			(void)snprintf(log_buf, log_sz, "zwrt: no radio on band %u",
+				       (unsigned)cfg->band_bit);
+		return ZMESH_ERR_NOENT;
+	}
+
+	ch_want_auto = (cfg->channel == 0U);
+	if (cfg->mask & ZMESH_EXT_RCFG_HAS_HTMODE)
+		ht_want_auto = (cfg->htmode[0] == '\0' ||
+				strcmp(cfg->htmode, "auto") == 0);
+	if ((cfg->mask & ZMESH_EXT_RCFG_HAS_HTMODE) && !ht_want_auto &&
+	    !htmode_safe(cfg->htmode))
+		return ZMESH_ERR_INVAL;
+
+	if (g_root_prefix[0] != '\0') {
+		bool ch_change = (cfg->mask & ZMESH_EXT_RCFG_HAS_CHANNEL) &&
+				 (cfg->channel != r->channel);
+		bool ht_change = false;
+		uint8_t wmask = 0U;
+
+		if (cfg->mask & ZMESH_EXT_RCFG_HAS_HTMODE) {
+			const char *want = ht_want_auto ? "" : cfg->htmode;
+			ht_change = (strcmp(want, r->htmode) != 0);
+		}
+		if (!ch_change && !ht_change) {
+			if (log_buf && log_sz > 0U)
+				(void)snprintf(log_buf, log_sz,
+					       "zwrt: radio_cfg band=%u already in sync",
+					       (unsigned)cfg->band_bit);
+			return ZMESH_OK;
+		}
+		if (ch_change)
+			wmask |= ZMESH_EXT_RCFG_HAS_CHANNEL;
+		if (ht_change)
+			wmask |= ZMESH_EXT_RCFG_HAS_HTMODE;
+		if (!rewrite_sandbox_radio_dev(r->uci_name, wmask, cfg->channel,
+					       (ht_change && !ht_want_auto) ?
+					       cfg->htmode : NULL))
+			return ZMESH_ERR_IO;
+		if (log_buf && log_sz > 0U)
+			(void)snprintf(log_buf, log_sz,
+				       "zwrt: radio_cfg band=%u ch=%u htmode=%s (sandbox)",
+				       (unsigned)cfg->band_bit, (unsigned)cfg->channel,
+				       (cfg->mask & ZMESH_EXT_RCFG_HAS_HTMODE) ?
+				       (ht_want_auto ? "auto" : cfg->htmode) : "-");
+		return ZMESH_OK;
+	}
+
+	if (g_dry_run) {
+		if (log_buf && log_sz > 0U)
+			(void)snprintf(log_buf, log_sz,
+				       "zwrt: radio_cfg band=%u ch=%u htmode=%s (dry-run)",
+				       (unsigned)cfg->band_bit, (unsigned)cfg->channel,
+				       (cfg->mask & ZMESH_EXT_RCFG_HAS_HTMODE) ?
+				       (ht_want_auto ? "auto" : cfg->htmode) : "-");
+		return ZMESH_OK;
+	}
+
+	if (cfg->mask & ZMESH_EXT_RCFG_HAS_CHANNEL) {
+		if (cfg->channel != r->channel) {
+			(void)snprintf(key_buf, sizeof(key_buf),
+				       "wireless.%.23s.channel", r->uci_name);
+			if (ch_want_auto) {
+				uci_del_k(key_buf);
+			} else {
+				(void)snprintf(val_buf, sizeof(val_buf), "%u",
+					       (unsigned)cfg->channel);
+				uci_set_kv(key_buf, val_buf);
+			}
+			ch_set = true;
+		}
+	}
+	if (cfg->mask & ZMESH_EXT_RCFG_HAS_HTMODE) {
+		(void)snprintf(key_buf, sizeof(key_buf),
+			       "wireless.%.23s.htmode", r->uci_name);
+		if (ht_want_auto) {
+			if (r->htmode[0] != '\0') {
+				uci_del_k(key_buf);
+				ht_set = true;
+			}
+		} else if (strcmp(cfg->htmode, r->htmode) != 0) {
+			uci_set_kv(key_buf, cfg->htmode);
+			ht_set = true;
+		}
+	}
+
+	if (ch_set || ht_set) {
+		char *av_commit[4] = { "uci", "commit", "wireless", NULL };
+		char *av_reload[3] = { "/sbin/wifi", "reload", NULL };
+		(void)run_exec_sync(av_commit);
+		spawn_exec_detached(av_reload);
+	}
+
+	if (log_buf && log_sz > 0U)
+		(void)snprintf(log_buf, log_sz,
+			       "zwrt: radio_cfg band=%u ch=%u htmode=%s changed=%s",
+			       (unsigned)cfg->band_bit, (unsigned)cfg->channel,
+			       (cfg->mask & ZMESH_EXT_RCFG_HAS_HTMODE) ?
+			       (ht_want_auto ? "auto" : cfg->htmode) : "-",
+			       (ch_set || ht_set) ? "yes" : "no");
+	return ZMESH_OK;
 }
 
 static __attribute__((noinline)) void spawn_2pc_deadman(uint32_t tx_id, uint16_t timeout_sec)
@@ -1640,7 +1888,8 @@ static const struct zmesh_agent_backend_ops g_zwrt_ops = {
 	.assoc_ctrl      = zwrt_assoc_ctrl,
 	.detect_backhaul = zwrt_detect_backhaul,
 	.probe_ports     = zwrt_probe_ports,
-	.sync_neighbors  = zwrt_sync_neighbors
+	.sync_neighbors  = zwrt_sync_neighbors,
+	.apply_radio_cfg = zwrt_apply_radio_cfg
 };
 
 const struct zmesh_agent_backend_ops *zmesh_agent_backend_zwrt_ops(void)

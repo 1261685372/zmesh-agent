@@ -74,6 +74,8 @@ struct zmesh_agent_backend_ops {
 				   size_t *count_out);
 	zmesh_err_t (*sync_neighbors)(const struct zmesh_nr_entry_ir *entries,
 				      size_t count, char *log_buf, size_t log_sz);
+	zmesh_err_t (*apply_radio_cfg)(const struct zmesh_ext_radio_cfg_msg *cfg,
+				       char *log_buf, size_t log_sz);
 };
 
 struct zmesh_agent_ctx {
@@ -174,6 +176,9 @@ zmesh_err_t zmesh_agent_flush_sta(struct zmesh_agent_ctx *ag,
 zmesh_err_t zmesh_agent_sync_neighbors(struct zmesh_agent_ctx *ag,
 				       const struct zmesh_nr_entry_ir *entries,
 				       size_t count, char *log_buf, size_t log_sz);
+zmesh_err_t zmesh_agent_apply_radio_cfg(struct zmesh_agent_ctx *ag,
+					const struct zmesh_ext_radio_cfg_msg *cfg,
+					char *log_buf, size_t log_sz);
 zmesh_err_t zmesh_agent_rollback(struct zmesh_agent_ctx *ag, uint32_t tx_id,
 				 char *log_buf, size_t log_sz);
 void        zmesh_agent_tick(struct zmesh_agent_ctx *ag, uint64_t now_ms);

@@ -383,6 +383,27 @@ zmesh_err_t zmesh_agent_sync_neighbors(struct zmesh_agent_ctx *ag,
 	return rc;
 }
 
+zmesh_err_t zmesh_agent_apply_radio_cfg(struct zmesh_agent_ctx *ag,
+					const struct zmesh_ext_radio_cfg_msg *cfg,
+					char *log_buf, size_t log_sz)
+{
+	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
+	zmesh_err_t rc;
+
+	if (!ag || !cfg)
+		return ZMESH_ERR_INVAL;
+	if (!ops || !ops->apply_radio_cfg) {
+		if (log_buf && log_sz > 0U)
+			(void)snprintf(log_buf, log_sz,
+				       "radio_cfg: backend op missing");
+		return ZMESH_ERR_UNSUPPORTED;
+	}
+	rc = ops->apply_radio_cfg(cfg, log_buf, log_sz);
+	if (log_buf && log_sz > 0U && log_buf[0])
+		(void)snprintf(ag->last_log, sizeof(ag->last_log), "%s", log_buf);
+	return rc;
+}
+
 zmesh_err_t zmesh_agent_rollback(struct zmesh_agent_ctx *ag, uint32_t tx_id,
 				 char *log_buf, size_t log_sz)
 {
@@ -758,6 +779,21 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 		else if (tpc.phase == ZMESH_2PC_COMMIT)
 			(void)zmesh_agent_confirm_2pc(ag, tpc.tx_id, log_buf, sizeof(log_buf));
 		return ZMESH_OK;
+	}
+
+	{
+		const uint8_t *p_rcfg;
+		size_t rcfg_len = 0U;
+		struct zmesh_ext_radio_cfg_msg rcfg;
+
+		p_rcfg = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_RADIO_CFG, NULL,
+					     &rcfg_len);
+		if (p_rcfg && zmesh_ext_parse_radio_cfg(p_rcfg, rcfg_len, &rcfg) == ZMESH_OK) {
+			log_buf[0] = '\0';
+			(void)zmesh_agent_apply_radio_cfg(ag, &rcfg, log_buf,
+							  sizeof(log_buf));
+			return ZMESH_OK;
+		}
 	}
 
 	p_roam = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_ROAM_STEER, NULL, &roam_len);
