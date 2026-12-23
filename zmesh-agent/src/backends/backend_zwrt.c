@@ -31,6 +31,7 @@ struct zwrt_radio_cfg {
 	uint8_t band;        /* 0=2.4G, 1=5G, 2=6G */
 	uint8_t channel;
 	char    htmode[16];  /* raw UCI htmode value ("", i.e. absent == auto) */
+	uint8_t txpower;     /* current UCI txpower dBm; 0 == option absent (auto) */
 	uint16_t bw_mhz;
 	bool    disabled;
 };
@@ -250,6 +251,9 @@ static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 				r->bw_mhz = htmode_to_bw(rest);
 				(void)snprintf(r->htmode, sizeof(r->htmode),
 					       "%.15s", rest);
+			} else if (strcmp(tok2, "txpower") == 0) {
+				if (isdigit((unsigned char)rest[0]))
+					r->txpower = (uint8_t)atoi(rest);
 			} else if (strcmp(tok2, "disabled") == 0) {
 				r->disabled = (strcmp(rest, "1") == 0);
 			}
@@ -330,7 +334,10 @@ static zmesh_err_t zwrt_probe_radios(struct zmesh_radio_ir *radios, size_t max_r
 			       ((dst->band == 0U) ? 6U : 36U);
 		dst->bw_mhz = g_radios[i].bw_mhz ? g_radios[i].bw_mhz : 20U;
 		dst->max_nss = 2U;
-		dst->txpower_dbm = 20;
+		/* 0 = UCI option absent; the wire layer reports the driver
+		 * default (23) in that case. */
+		dst->txpower_dbm = (g_radios[i].txpower > 0U) ?
+				   (int8_t)g_radios[i].txpower : 0;
 		dst->dialect = ZMESH_DIALECT_NL80211;
 		(void)snprintf(dst->phy_name, sizeof(dst->phy_name), "phy%zu", i);
 		(void)snprintf(dst->ifname, sizeof(dst->ifname), "phy%zu-ap0", i);
@@ -1020,6 +1027,7 @@ zwrt_apply_radio_cfg(const struct zmesh_ext_radio_cfg_msg *cfg,
 	size_t n_rad = 0U, n_if = 0U, i;
 	struct zwrt_radio_cfg *r = NULL;
 	bool ch_want_auto, ht_want_auto = false, ch_set = false, ht_set = false;
+	bool pw_want_auto = false, pw_set = false, ds_set = false;
 	char key_buf[96], val_buf[16];
 
 	if (!cfg || cfg->band_bit > 2U)
@@ -1046,6 +1054,11 @@ zwrt_apply_radio_cfg(const struct zmesh_ext_radio_cfg_msg *cfg,
 	if ((cfg->mask & ZMESH_EXT_RCFG_HAS_HTMODE) && !ht_want_auto &&
 	    !htmode_safe(cfg->htmode))
 		return ZMESH_ERR_INVAL;
+	if (cfg->mask & ZMESH_EXT_RCFG_HAS_POWER) {
+		pw_want_auto = (cfg->power_dbm == 0U);
+		if (!pw_want_auto && cfg->power_dbm > 30U)
+			return ZMESH_ERR_INVAL;
+	}
 
 	if (g_root_prefix[0] != '\0') {
 		bool ch_change = (cfg->mask & ZMESH_EXT_RCFG_HAS_CHANNEL) &&
@@ -1056,6 +1069,19 @@ zwrt_apply_radio_cfg(const struct zmesh_ext_radio_cfg_msg *cfg,
 		if (cfg->mask & ZMESH_EXT_RCFG_HAS_HTMODE) {
 			const char *want = ht_want_auto ? "" : cfg->htmode;
 			ht_change = (strcmp(want, r->htmode) != 0);
+		}
+		/*
+		 * The sandbox rewriter only models channel/htmode; power and
+		 * disabled changes are acknowledged but not persisted here.
+		 */
+		if ((cfg->mask & (ZMESH_EXT_RCFG_HAS_POWER |
+				  ZMESH_EXT_RCFG_HAS_DISABLED)) && !ch_change && !ht_change) {
+			if (log_buf && log_sz > 0U)
+				(void)snprintf(log_buf, log_sz,
+					       "zwrt: radio_cfg band=%u power/disabled "
+					       "not modeled in sandbox",
+					       (unsigned)cfg->band_bit);
+			return ZMESH_OK;
 		}
 		if (!ch_change && !ht_change) {
 			if (log_buf && log_sz > 0U)
@@ -1084,10 +1110,14 @@ zwrt_apply_radio_cfg(const struct zmesh_ext_radio_cfg_msg *cfg,
 	if (g_dry_run) {
 		if (log_buf && log_sz > 0U)
 			(void)snprintf(log_buf, log_sz,
-				       "zwrt: radio_cfg band=%u ch=%u htmode=%s (dry-run)",
+				       "zwrt: radio_cfg band=%u ch=%u htmode=%s pw=%u dis=%u (dry-run)",
 				       (unsigned)cfg->band_bit, (unsigned)cfg->channel,
 				       (cfg->mask & ZMESH_EXT_RCFG_HAS_HTMODE) ?
-				       (ht_want_auto ? "auto" : cfg->htmode) : "-");
+				       (ht_want_auto ? "auto" : cfg->htmode) : "-",
+				       (cfg->mask & ZMESH_EXT_RCFG_HAS_POWER) ?
+				       (unsigned)cfg->power_dbm : 0xFFU,
+				       (cfg->mask & ZMESH_EXT_RCFG_HAS_DISABLED) ?
+				       (unsigned)cfg->disabled : 0xFFU);
 		return ZMESH_OK;
 	}
 
@@ -1118,8 +1148,33 @@ zwrt_apply_radio_cfg(const struct zmesh_ext_radio_cfg_msg *cfg,
 			ht_set = true;
 		}
 	}
+	if (cfg->mask & ZMESH_EXT_RCFG_HAS_POWER) {
+		(void)snprintf(key_buf, sizeof(key_buf),
+			       "wireless.%.23s.txpower", r->uci_name);
+		if (pw_want_auto) {
+			if (r->txpower != 0U) {
+				uci_del_k(key_buf);
+				pw_set = true;
+			}
+		} else if ((unsigned)cfg->power_dbm != r->txpower) {
+			(void)snprintf(val_buf, sizeof(val_buf), "%u",
+				       (unsigned)cfg->power_dbm);
+			uci_set_kv(key_buf, val_buf);
+			pw_set = true;
+		}
+	}
+	if (cfg->mask & ZMESH_EXT_RCFG_HAS_DISABLED) {
+		bool want = (cfg->disabled != 0U);
+		if (want != r->disabled) {
+			(void)snprintf(key_buf, sizeof(key_buf),
+				       "wireless.%.23s.disabled", r->uci_name);
+			(void)snprintf(val_buf, sizeof(val_buf), "%u", want ? 1U : 0U);
+			uci_set_kv(key_buf, val_buf);
+			ds_set = true;
+		}
+	}
 
-	if (ch_set || ht_set) {
+	if (ch_set || ht_set || pw_set || ds_set) {
 		char *av_commit[4] = { "uci", "commit", "wireless", NULL };
 		char *av_reload[3] = { "/sbin/wifi", "reload", NULL };
 		(void)run_exec_sync(av_commit);
@@ -1128,11 +1183,15 @@ zwrt_apply_radio_cfg(const struct zmesh_ext_radio_cfg_msg *cfg,
 
 	if (log_buf && log_sz > 0U)
 		(void)snprintf(log_buf, log_sz,
-			       "zwrt: radio_cfg band=%u ch=%u htmode=%s changed=%s",
+			       "zwrt: radio_cfg band=%u ch=%u htmode=%s pw=%u dis=%u changed=%s",
 			       (unsigned)cfg->band_bit, (unsigned)cfg->channel,
 			       (cfg->mask & ZMESH_EXT_RCFG_HAS_HTMODE) ?
 			       (ht_want_auto ? "auto" : cfg->htmode) : "-",
-			       (ch_set || ht_set) ? "yes" : "no");
+			       (cfg->mask & ZMESH_EXT_RCFG_HAS_POWER) ?
+			       (unsigned)cfg->power_dbm : 0xFFU,
+			       (cfg->mask & ZMESH_EXT_RCFG_HAS_DISABLED) ?
+			       (unsigned)cfg->disabled : 0xFFU,
+			       (ch_set || ht_set || pw_set || ds_set) ? "yes" : "no");
 	return ZMESH_OK;
 }
 

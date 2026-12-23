@@ -39,6 +39,8 @@ extern "C" {
 #define ZMESH_CMDU_OPER_CHAN_REPORT     0x8008U
 #define ZMESH_CMDU_AP_METRICS_QUERY     0x800BU
 #define ZMESH_CMDU_AP_METRICS_RESP      0x800CU
+#define ZMESH_CMDU_ASSOC_STA_METRICS_Q  0x800DU
+#define ZMESH_CMDU_ASSOC_STA_METRICS_R  0x800EU
 #define ZMESH_CMDU_CLIENT_STEER_REQ     0x8014U
 #define ZMESH_CMDU_CLIENT_STEER_BTM     0x8015U
 #define ZMESH_CMDU_CLIENT_ASSOC_CTRL    0x8016U
@@ -66,6 +68,7 @@ extern "C" {
 #define ZMESH_TLV_OPER_CHAN_REPORT      0x8FU
 #define ZMESH_TLV_CLIENT_ASSOC_EVENT    0x92U
 #define ZMESH_TLV_AP_METRICS            0x94U
+#define ZMESH_TLV_STA_MAC_ADDR          0x95U
 #define ZMESH_TLV_ASSOC_STA_LINK_METRIC 0x96U
 #define ZMESH_TLV_STEERING_REQ          0x9BU
 #define ZMESH_TLV_CLIENT_ASSOC_CTRL     0x9DU
@@ -418,9 +421,11 @@ zmesh_err_t zmesh_ext_put_ft_config(struct zmesh_cmdu_writer *w,
 zmesh_err_t zmesh_ext_parse_ft_config(const uint8_t *payload, size_t len,
 				      struct zmesh_ext_ft_config_msg *out);
 
-/* ZMesh-Ext SubType 0x0C: per-band radio channel/htmode config (controller -> agent) */
+/* ZMesh-Ext SubType 0x0C: per-band radio channel/htmode/power/disabled config (controller -> agent) */
 #define ZMESH_EXT_RCFG_HAS_CHANNEL 0x01U /* bit0: channel field is present */
 #define ZMESH_EXT_RCFG_HAS_HTMODE  0x02U /* bit1: htmode field is present */
+#define ZMESH_EXT_RCFG_HAS_POWER   0x04U /* bit2: power_dbm byte is present (appended after htmode) */
+#define ZMESH_EXT_RCFG_HAS_DISABLED 0x10U /* bit4: radio disabled flag is present (appended last) */
 
 struct zmesh_ext_radio_cfg_msg {
 	uint8_t  band_bit;    /* 0=2.4G, 1=5G, 2=6G */
@@ -428,6 +433,8 @@ struct zmesh_ext_radio_cfg_msg {
 	uint8_t  channel;     /* 0=auto -> agent removes the channel option */
 	uint8_t  htmode_len;  /* 0..15; 0 with HAS_HTMODE, or "auto" -> remove */
 	char     htmode[16];
+	uint8_t  power_dbm;   /* valid when mask & HAS_POWER: 1..30 dBm, 0=remove option (auto) */
+	uint8_t  disabled;    /* valid when mask & HAS_DISABLED: 1=radio off, 0=radio on */
 };
 
 zmesh_err_t zmesh_ext_put_radio_cfg(struct zmesh_cmdu_writer *w,

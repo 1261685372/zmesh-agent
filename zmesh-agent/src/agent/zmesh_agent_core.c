@@ -1229,6 +1229,51 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 		return rc;
 	}
 
+	if (hdr.msg_type == ZMESH_CMDU_ASSOC_STA_METRICS_Q) {
+		/*
+		 * Per-STA link metric query (0x800D): answer with 0x800E
+		 * carrying one 0x96 TLV per matched STA (same 26-byte layout
+		 * as zmesh_1905_build_ap_metrics_resp). TLV 0x95 selects a
+		 * single STA; an absent or zero MAC answers for all STAs.
+		 */
+		const struct zmesh_tlv_span *qm = zmesh_tlv_find(tlvs,
+								  ZMESH_TLV_STA_MAC_ADDR);
+		struct zmesh_cmdu_writer w;
+		size_t i;
+
+		if (!reply_buf || reply_cap == 0U)
+			return ZMESH_OK;
+		(void)zmesh_agent_refresh_telemetry(ag);
+		zmesh_cmdu_init(&w, reply_buf, reply_cap,
+				ZMESH_CMDU_ASSOC_STA_METRICS_R, hdr.mid,
+				ZMESH_1905_FLAG_LAST_FRAG);
+		for (i = 0U; i < ag->sta_count &&
+			     i < ZMESH_MAX_AGENT_STAS && !w.overflow; ++i) {
+			const struct zmesh_sta_metric_ir *s = &ag->stas[i];
+			uint8_t slm[26];
+
+			if (qm && qm->len >= 6U && memcmp(qm->val, s->mac, 6U) != 0)
+				continue;
+			memset(slm, 0, sizeof(slm));
+			memcpy(slm, s->mac, 6U);
+			slm[6] = 1U;
+			memcpy(slm + 7U, s->bssid, 6U);
+			/* 50 ms measurement age (bytes 13..16, informational) */
+			slm[16] = 50U;
+			/* tx/rx rates as 4-byte BE32 at offsets 17 and 21 */
+			slm[19] = (uint8_t)((s->tx_mbps >> 8) & 0xFFU);
+			slm[20] = (uint8_t)(s->tx_mbps & 0xFFU);
+			slm[23] = (uint8_t)((s->rx_mbps >> 8) & 0xFFU);
+			slm[24] = (uint8_t)(s->rx_mbps & 0xFFU);
+			slm[25] = s->rcpi ? s->rcpi : 120U;
+			(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_ASSOC_STA_LINK_METRIC,
+						 slm, sizeof(slm));
+		}
+		if (zmesh_cmdu_finish(&w, reply_len) == ZMESH_OK)
+			ag->tx_frames++;
+		return ZMESH_OK;
+	}
+
 	if (hdr.msg_type == ZMESH_CMDU_CLIENT_STEER_REQ) {
 		const struct zmesh_tlv_span *st = zmesh_tlv_find(tlvs, ZMESH_TLV_STEERING_REQ);
 		struct zmesh_roam_req_ir roam;

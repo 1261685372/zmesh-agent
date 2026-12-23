@@ -13,6 +13,10 @@
 const uint8_t ZMESH_1905_MCAST_MAC[6] = { 0x01, 0x80, 0xC2, 0x00, 0x00, 0x13 };
 const uint8_t ZMESH_EXT_OUI[3]        = { ZMESH_EXT_OUI_0, ZMESH_EXT_OUI_1, ZMESH_EXT_OUI_2 };
 
+/* Forward decl: build_topo_resp_full emits 0x8F TLVs before the definition */
+static bool put_oper_chan_tlv(struct zmesh_cmdu_writer *w,
+			      const struct zmesh_radio_ir *r);
+
 static uint16_t get_be16(const uint8_t *p)
 {
 	return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
@@ -1046,6 +1050,7 @@ zmesh_err_t zmesh_1905_build_topo_resp_full(uint8_t *buf, size_t cap, size_t *ou
 	struct zmesh_cmdu_writer w;
 	uint8_t svc[2];
 	uint8_t prof = ZMESH_MAP_PROFILE_R2;
+	size_t ri;
 
 	if (!al_mac)
 		return ZMESH_ERR_INVAL;
@@ -1057,6 +1062,13 @@ zmesh_err_t zmesh_1905_build_topo_resp_full(uint8_t *buf, size_t cap, size_t *ou
 	put_topo_device_info(&w, al_mac, radios, radio_count);
 	put_topo_device_id(&w, dev_name, vendor, model);
 	put_topo_oper_bss(&w, radios, radio_count);
+	/*
+	 * Per-radio Operating Channel Report (0x8F): lets the controller
+	 * refresh band/channel/bw/txpower on every topology response, not
+	 * only after a Channel Selection Request.
+	 */
+	for (ri = 0U; radios && ri < radio_count && ri < ZMESH_MAX_RADIOS; ++ri)
+		(void)put_oper_chan_tlv(&w, &radios[ri]);
 	put_topo_assoc_clients(&w, radios, radio_count, stas, sta_count);
 	(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_SUPPORTED_SERVICE, svc, 2U);
 	(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_MULTIAP_PROFILE, &prof, 1U);
@@ -1166,6 +1178,40 @@ zmesh_err_t zmesh_1905_build_chan_sel_resp(uint8_t *buf, size_t cap, size_t *out
 	return zmesh_cmdu_finish(&w, out_len);
 }
 
+/*
+ * Emit one Operating Channel Report TLV (0x8F) for a single radio:
+ * ruid(6) + noc(1) + OpClass pairs + trailing txpower(1). Layout matches
+ * the controller's extract_topo_tlvs 0x8F branch (Multi-AP 17.2.17).
+ * Skips aux/IoT radios and radios without a usable RUID.
+ */
+static bool put_oper_chan_tlv(struct zmesh_cmdu_writer *w,
+			      const struct zmesh_radio_ir *r)
+{
+	uint8_t rpt[14];
+	uint8_t ch = r->channel ? r->channel : ((r->band == 0U) ? 1U : 36U);
+	uint8_t oc20 = zmesh_channel_to_opclass_20m(ch, r->band);
+	uint8_t cch = ch;
+	uint8_t oc_wide = radio_wide_opclass(r, &cch);
+	size_t off = 7U;
+
+	if (!w || !r || r->aux_iot || zmesh_mac_is_zero(r->ruid))
+		return false;
+	memcpy(rpt, r->ruid, 6U);
+	/* INV-PRPL-03: Pair 20MHz primary OpClass + Wide OpClass when bw >= 40MHz */
+	rpt[off++] = oc20;
+	rpt[off++] = ch;
+	if (oc_wide != oc20) {
+		rpt[6] = 2U;
+		rpt[off++] = oc_wide;
+		rpt[off++] = cch;
+	} else {
+		rpt[6] = 1U;
+	}
+	rpt[off++] = (uint8_t)((r->txpower_dbm > 0) ? r->txpower_dbm : 23);
+	return zmesh_cmdu_put_tlv(w, ZMESH_TLV_OPER_CHAN_REPORT, rpt,
+				  (uint16_t)off) == ZMESH_OK;
+}
+
 zmesh_err_t zmesh_1905_build_oper_chan_report(uint8_t *buf, size_t cap, size_t *out_len,
 					      uint16_t mid,
 					      const struct zmesh_radio_ir *radios,
@@ -1176,31 +1222,8 @@ zmesh_err_t zmesh_1905_build_oper_chan_report(uint8_t *buf, size_t cap, size_t *
 
 	zmesh_cmdu_init(&w, buf, cap, ZMESH_CMDU_OPER_CHAN_REPORT, mid,
 			ZMESH_1905_FLAG_LAST_FRAG);
-	for (i = 0U; radios && i < radio_count && i < ZMESH_MAX_RADIOS; ++i) {
-		const struct zmesh_radio_ir *r = &radios[i];
-		uint8_t rpt[14];
-		uint8_t ch = r->channel ? r->channel : ((r->band == 0U) ? 1U : 36U);
-		uint8_t oc20 = zmesh_channel_to_opclass_20m(ch, r->band);
-		uint8_t cch = ch;
-		uint8_t oc_wide = radio_wide_opclass(r, &cch);
-		size_t off = 7U;
-
-		if (r->aux_iot || zmesh_mac_is_zero(r->ruid))
-			continue;
-		memcpy(rpt, r->ruid, 6U);
-		/* INV-PRPL-03: Pair 20MHz primary OpClass + Wide OpClass when bw >= 40MHz */
-		rpt[off++] = oc20;
-		rpt[off++] = ch;
-		if (oc_wide != oc20) {
-			rpt[6] = 2U;
-			rpt[off++] = oc_wide;
-			rpt[off++] = cch;
-		} else {
-			rpt[6] = 1U;
-		}
-		rpt[off++] = (uint8_t)((r->txpower_dbm > 0) ? r->txpower_dbm : 23);
-		(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_OPER_CHAN_REPORT, rpt, (uint16_t)off);
-	}
+	for (i = 0U; radios && i < radio_count && i < ZMESH_MAX_RADIOS; ++i)
+		(void)put_oper_chan_tlv(&w, &radios[i]);
 	return zmesh_cmdu_finish(&w, out_len);
 }
 
@@ -2310,15 +2333,22 @@ zmesh_err_t zmesh_ext_parse_ft_config(const uint8_t *payload, size_t len,
 /*
  * ZMesh-Ext SubType 0x0C (ZMESH_EXT_SUB_RADIO_CFG)
  *   body: band_bit(1) + mask(1) + channel(1) + htmode_len(1) + [htmode]
+ *         + [power_dbm if mask bit2] + [disabled if mask bit4]
  *   channel=0 means auto (agent removes the channel UCI option); htmode_len=0
- *   with HAS_HTMODE set, or htmode=="auto", means remove the htmode option.
+ *   with HAS_HTMODE set, or htmode=="auto", means remove the htmode option;
+ *   power_dbm=0 means remove the txpower option (follow driver auto);
+ *   disabled=1 turns the radio off, 0 turns it back on.
+ *   Optional bytes are appended after htmode in fixed order (power, disabled)
+ *   so old agents parse the fixed prefix and ignore the appended bytes, and
+ *   new agents against old frames see the mask bits clear and skip them.
  */
 zmesh_err_t zmesh_ext_put_radio_cfg(struct zmesh_cmdu_writer *w,
 				    const struct zmesh_ext_radio_cfg_msg *msg,
 				    uint8_t flags)
 {
-	uint8_t body[4 + 16];
+	uint8_t body[4 + 16 + 2];
 	uint16_t hlen;
+	size_t off;
 
 	if (!w || !msg)
 		return ZMESH_ERR_INVAL;
@@ -2331,14 +2361,20 @@ zmesh_err_t zmesh_ext_put_radio_cfg(struct zmesh_cmdu_writer *w,
 	hlen = msg->htmode_len;
 	if (hlen > 0U)
 		memcpy(body + 4, msg->htmode, hlen);
+	off = 4U + (size_t)hlen;
+	if (msg->mask & ZMESH_EXT_RCFG_HAS_POWER)
+		body[off++] = msg->power_dbm;
+	if (msg->mask & ZMESH_EXT_RCFG_HAS_DISABLED)
+		body[off++] = msg->disabled;
 	return put_ext_tlv(w, ZMESH_EXT_SUB_RADIO_CFG, flags, body,
-			   (uint16_t)(4U + hlen));
+			   (uint16_t)off);
 }
 
 zmesh_err_t zmesh_ext_parse_radio_cfg(const uint8_t *payload, size_t len,
 				      struct zmesh_ext_radio_cfg_msg *out)
 {
 	uint16_t hlen;
+	size_t off;
 
 	if (!payload || !out || len < 4U)
 		return ZMESH_ERR_PARSE;
@@ -2353,5 +2389,10 @@ zmesh_err_t zmesh_ext_parse_radio_cfg(const uint8_t *payload, size_t len,
 	if (hlen > 0U)
 		memcpy(out->htmode, payload + 4, hlen);
 	out->htmode[hlen] = '\0';
+	off = 4U + (size_t)hlen;
+	if ((out->mask & ZMESH_EXT_RCFG_HAS_POWER) && off < len)
+		out->power_dbm = payload[off++];
+	if ((out->mask & ZMESH_EXT_RCFG_HAS_DISABLED) && off < len)
+		out->disabled = payload[off];
 	return ZMESH_OK;
 }
