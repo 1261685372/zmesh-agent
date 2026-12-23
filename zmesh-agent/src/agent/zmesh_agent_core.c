@@ -623,6 +623,35 @@ static void record_applied_intent(struct zmesh_agent_ctx *ag,
 	}
 }
 
+/* Apply one per-band credential block of a split-band EXT intent. Each
+ * block becomes a band-scoped intent copy (band_mask = 1<<band_bit) so
+ * backends only touch the matching radio and the 2.4 GHz SSID/PSK never
+ * overwrites the 5 GHz configuration. noinline keeps the extra IR copy
+ * out of handle_ext_vendor_cmd's stack frame. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static zmesh_err_t apply_ext_band_intent(struct zmesh_agent_ctx *ag,
+					 const struct zmesh_intent_ir *intent,
+					 uint8_t block_idx,
+					 char *log_buf, size_t log_sz)
+{
+	struct zmesh_intent_ir band_intent = *intent;
+	const struct zmesh_intent_band_cred *bc = &intent->band_creds[block_idx];
+
+	if (bc->band_bit > 2U)
+		return ZMESH_ERR_INVAL;
+	band_intent.band_mask    = (uint8_t)(1U << bc->band_bit);
+	band_intent.akm_mask     = bc->akm_mask ? bc->akm_mask : intent->akm_mask;
+	(void)snprintf(band_intent.ssid, sizeof(band_intent.ssid),
+		       "%s", bc->ssid);
+	(void)snprintf(band_intent.passphrase, sizeof(band_intent.passphrase),
+		       "%s", bc->passphrase);
+	band_intent.n_band_creds = 0U;
+	(void)record_applied_intent(ag, &band_intent);
+	return zmesh_agent_apply_intent(ag, &band_intent, log_buf, log_sz);
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
@@ -686,8 +715,24 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 		}
 
 		log_buf[0] = '\0';
-		record_applied_intent(ag, &intent);
-		arc = zmesh_agent_apply_intent(ag, &intent, log_buf, sizeof(log_buf));
+		if (intent.n_band_creds > 0U) {
+			/* Split-band intent: apply each per-band credential
+			 * block only to its own radio so a band-specific
+			 * 5 GHz SSID/PSK is not smeared over 2.4 GHz (and
+			 * vice versa). */
+			uint8_t b;
+
+			arc = ZMESH_OK;
+			for (b = 0U; b < intent.n_band_creds; ++b) {
+				zmesh_err_t barc = apply_ext_band_intent(ag, &intent, b,
+									log_buf, sizeof(log_buf));
+				if (barc != ZMESH_OK)
+					arc = barc;
+			}
+		} else {
+			record_applied_intent(ag, &intent);
+			arc = zmesh_agent_apply_intent(ag, &intent, log_buf, sizeof(log_buf));
+		}
 		if (arc != ZMESH_OK)
 			ag->pending_2pc_armed = false;
 

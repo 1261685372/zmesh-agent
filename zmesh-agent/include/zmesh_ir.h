@@ -136,6 +136,18 @@ struct zmesh_node_ir {
 	struct zmesh_radio_ir radios[ZMESH_MAX_RADIOS];
 };
 
+/* Per-band credential block carried in the optional EXT_INTENT_DELTA
+ * tail (split-band intents). Legacy intents carry a single SSID/PSK and
+ * leave n_band_creds at 0. */
+#define ZMESH_EXT_MAX_BAND_CREDS 3U
+
+struct zmesh_intent_band_cred {
+	uint8_t  band_bit;      /* 0=2.4G, 1=5G, 2=6G */
+	char     ssid[33];
+	char     passphrase[65];
+	uint8_t  akm_mask;      /* 0 = fall back to the intent-wide akm_mask */
+};
+
 struct zmesh_intent_ir {
 	uint32_t tx_id;
 	char     ssid[33];
@@ -149,6 +161,8 @@ struct zmesh_intent_ir {
 	bool     roam_11r;
 	uint16_t mdid;
 	uint8_t  band_mask;   /* 0=all bands, bit0=2.4G, bit1=5G, bit2=6G */
+	uint8_t  n_band_creds; /* per-band blocks on the wire (0=legacy single SSID) */
+	struct zmesh_intent_band_cred band_creds[ZMESH_EXT_MAX_BAND_CREDS];
 };
 
 struct zmesh_roam_req_ir {

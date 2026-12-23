@@ -536,6 +536,48 @@ zmesh_err_t zmesh_ext_parse_intent(const uint8_t *payload, size_t len,
 	if (plen > 0U)
 		memcpy(out->passphrase, payload + off, plen);
 	out->passphrase[plen] = '\0';
+	off += plen;
+
+	/* Optional per-band credential section (split-band, ZMesh-Ext v1.3+):
+	 *   U8 n_bands, then n_bands x { U8 band_bit, U8 ssid_len+ssid,
+	 *                                U8 psk_len+psk, U8 akm_mask }
+	 * Legacy payloads end right after the PSK, so the section is only
+	 * consumed when well-formed trailing bytes are present; a malformed
+	 * tail degrades to the legacy single-credential behaviour (n_band_creds
+	 * stays 0 and the core applies the primary SSID to every radio). */
+	out->n_band_creds = 0U;
+	if (off < len) {
+		uint8_t n = payload[off++];
+		uint8_t got = 0U;
+
+		if (n >= 1U && n <= ZMESH_EXT_MAX_BAND_CREDS) {
+			while (got < n) {
+				struct zmesh_intent_band_cred *bc = &out->band_creds[got];
+				uint8_t bslen, bpslen;
+
+				if (off + 4U > len)
+					break; /* band_bit + 2 lengths + akm minimum */
+				bc->band_bit = payload[off++];
+				if (bc->band_bit > 2U)
+					break;
+				bslen = payload[off++];
+				if (bslen > 32U || off + bslen + 2U > len)
+					break; /* ssid bytes + psk_len + akm */
+				memcpy(bc->ssid, payload + off, bslen);
+				bc->ssid[bslen] = '\0';
+				off += bslen;
+				bpslen = payload[off++];
+				if (bpslen > 64U || off + bpslen + 1U > len)
+					break; /* psk bytes + akm */
+				memcpy(bc->passphrase, payload + off, bpslen);
+				bc->passphrase[bpslen] = '\0';
+				off += bpslen;
+				bc->akm_mask = payload[off++];
+				got++;
+			}
+		}
+		out->n_band_creds = got;
+	}
 	return ZMESH_OK;
 }
 
