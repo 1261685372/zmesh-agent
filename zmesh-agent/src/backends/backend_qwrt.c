@@ -582,15 +582,19 @@ static ZMESH_NOINLINE zmesh_err_t qwrt_exec_argv(const char *const argv[],
 		(void)poll(&pfd_in, 1U, wait_ms);
 	}
 
-	if (reaped && out_stdout && out_cap > 1U && out_pos + 1U < out_cap) {
-		ssize_t nr = read(pfd[0], chunk, sizeof(chunk));
-		if (nr > 0) {
-			size_t cn = (size_t)nr;
-			if (out_pos + cn >= out_cap)
-				cn = out_cap - 1U - out_pos;
-			memcpy(out_stdout + out_pos, chunk, cn);
-			out_pos += cn;
-			out_stdout[out_pos] = '\0';
+	if (reaped && out_stdout && out_cap > 1U) {
+		while (out_pos + 1U < out_cap) {
+			ssize_t nr = read(pfd[0], chunk, sizeof(chunk));
+			if (nr <= 0)
+				break;
+			{
+				size_t cn = (size_t)nr;
+				if (out_pos + cn >= out_cap)
+					cn = out_cap - 1U - out_pos;
+				memcpy(out_stdout + out_pos, chunk, cn);
+				out_pos += cn;
+				out_stdout[out_pos] = '\0';
+			}
 		}
 	}
 	(void)close(pfd[0]);
