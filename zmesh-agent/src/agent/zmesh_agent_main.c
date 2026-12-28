@@ -563,6 +563,73 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 	return 0;
 }
 
+static __attribute__((noinline)) int run_fttr_probe_once(struct zmesh_agent_ctx *ag,
+					      const char *bridge, bool verbose)
+{
+	struct zmesh_fttr_adopt_ctx *fc = calloc(1U, sizeof(*fc));
+	struct zmesh_fttr_l1_info l1;
+	char y_reason[96] = "", l2_reason[96] = "", ctrl_s[18] = "00:00:00:00:00:00";
+	char y_esc[192], l2_esc[192], vend_esc[64], eq_esc[64];
+	bool yielded, l1_ok, l2_ok, bridged, cascade, l3_ok = false;
+
+	if (!fc)
+		return 1;
+	(void)zmesh_agent_refresh_telemetry(ag);
+	zmesh_fttr_adopt_init(fc, bridge, true, true, verbose);
+	yielded = zmesh_fttr_should_yield(fc, y_reason, sizeof(y_reason));
+	bridged = zmesh_fttr_is_pon_bridged(fc);
+	cascade = zmesh_fttr_cascade_enabled(fc);
+	l1_ok   = zmesh_fttr_check_l1(fc, &l1);
+	l2_ok   = zmesh_fttr_check_l2(fc, l2_reason, sizeof(l2_reason));
+
+	if (!yielded && !bridged && l1_ok && l2_ok) {
+		uint64_t end_ms = zmesh_mono_ms() + 5000ULL;
+		while (zmesh_mono_ms() < end_ms && !l3_ok) {
+			bool reopen = false;
+			zmesh_fttr_adopt_tick(fc, ag, zmesh_mono_ms(), &reopen);
+			if (fc->probe_fd >= 0) {
+				struct pollfd pfd = { .fd = fc->probe_fd, .events = POLLIN };
+				int prc = poll(&pfd, 1U, 250);
+				if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+					(void)poll(NULL, 0U, 100);
+				} else if (prc > 0 && (pfd.revents & POLLIN)) {
+					if (zmesh_fttr_handle_probe_rx(fc, ag)) {
+						l3_ok = true;
+						zmesh_format_mac(fc->ctrl_mac, ctrl_s);
+					}
+				}
+			} else {
+				break;
+			}
+		}
+	}
+	(void)zmesh_json_escape(y_esc, sizeof(y_esc), y_reason);
+	(void)zmesh_json_escape(l2_esc, sizeof(l2_esc), l2_reason);
+	(void)zmesh_json_escape(vend_esc, sizeof(vend_esc), l1.olt_vendor);
+	(void)zmesh_json_escape(eq_esc, sizeof(eq_esc), l1.olt_equipment_id);
+	printf("{\"yielded\":%s,\"yield_reason\":\"%s\",\"pon_bridged\":%s,"
+	       "\"fttr_cascade\":%s,"
+	       "\"l1_ok\":%s,\"pond\":%s,\"auth_ok\":%s,"
+	       "\"olt_vendor\":\"%s\",\"olt_eq\":\"%s\","
+	       "\"service_ready\":%s,\"pon_carrier\":%s,"
+	       "\"l2_ok\":%s,\"l2_reason\":\"%s\","
+	       "\"l3_ok\":%s,\"l3_tx\":%u,\"l3_ctrl_mac\":\"%s\"}\n",
+	       yielded ? "true" : "false", y_esc,
+	       bridged ? "true" : "false",
+	       cascade ? "true" : "false",
+	       l1_ok ? "true" : "false",
+	       l1.pond_reachable ? "true" : "false",
+	       l1.auth_ok ? "true" : "false",
+	       vend_esc, eq_esc,
+	       l1.service_ready ? "true" : "false",
+	       l1.pon_carrier ? "true" : "false",
+	       l2_ok ? "true" : "false", l2_esc,
+	       l3_ok ? "true" : "false", (unsigned)fc->probe_tx_cnt, ctrl_s);
+	zmesh_fttr_adopt_close(fc);
+	free(fc);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	struct zmesh_agent_ctx *ag;
@@ -914,71 +981,9 @@ int main(int argc, char **argv)
 	}
 
 	if (fttr_probe_once) {
-		struct zmesh_fttr_adopt_ctx *fc = calloc(1U, sizeof(*fc));
-		struct zmesh_fttr_l1_info l1;
-		char y_reason[96] = "", l2_reason[96] = "", ctrl_s[18] = "00:00:00:00:00:00";
-		char y_esc[192], l2_esc[192], vend_esc[64], eq_esc[64];
-		bool yielded, l1_ok, l2_ok, bridged, cascade, l3_ok = false;
-
-		if (!fc) {
-			free(ag);
-			return 1;
-		}
-		(void)zmesh_agent_refresh_telemetry(ag);
-		zmesh_fttr_adopt_init(fc, bridge, true, true, verbose);
-		yielded = zmesh_fttr_should_yield(fc, y_reason, sizeof(y_reason));
-		bridged = zmesh_fttr_is_pon_bridged(fc);
-		cascade = zmesh_fttr_cascade_enabled(fc);
-		l1_ok   = zmesh_fttr_check_l1(fc, &l1);
-		l2_ok   = zmesh_fttr_check_l2(fc, l2_reason, sizeof(l2_reason));
-
-		if (!yielded && !bridged && l1_ok && l2_ok) {
-			uint64_t end_ms = zmesh_mono_ms() + 5000ULL;
-			while (zmesh_mono_ms() < end_ms && !l3_ok) {
-				bool reopen = false;
-				zmesh_fttr_adopt_tick(fc, ag, zmesh_mono_ms(), &reopen);
-				if (fc->probe_fd >= 0) {
-					struct pollfd pfd = { .fd = fc->probe_fd, .events = POLLIN };
-					int prc = poll(&pfd, 1U, 250);
-					if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-						(void)poll(NULL, 0U, 100);
-					} else if (prc > 0 && (pfd.revents & POLLIN)) {
-						if (zmesh_fttr_handle_probe_rx(fc, ag)) {
-							l3_ok = true;
-							zmesh_format_mac(fc->ctrl_mac, ctrl_s);
-						}
-					}
-				} else {
-					break;
-				}
-			}
-		}
-		(void)zmesh_json_escape(y_esc, sizeof(y_esc), y_reason);
-		(void)zmesh_json_escape(l2_esc, sizeof(l2_esc), l2_reason);
-		(void)zmesh_json_escape(vend_esc, sizeof(vend_esc), l1.olt_vendor);
-		(void)zmesh_json_escape(eq_esc, sizeof(eq_esc), l1.olt_equipment_id);
-		printf("{\"yielded\":%s,\"yield_reason\":\"%s\",\"pon_bridged\":%s,"
-		       "\"fttr_cascade\":%s,"
-		       "\"l1_ok\":%s,\"pond\":%s,\"auth_ok\":%s,"
-		       "\"olt_vendor\":\"%s\",\"olt_eq\":\"%s\","
-		       "\"service_ready\":%s,\"pon_carrier\":%s,"
-		       "\"l2_ok\":%s,\"l2_reason\":\"%s\","
-		       "\"l3_ok\":%s,\"l3_tx\":%u,\"l3_ctrl_mac\":\"%s\"}\n",
-		       yielded ? "true" : "false", y_esc,
-		       bridged ? "true" : "false",
-		       cascade ? "true" : "false",
-		       l1_ok ? "true" : "false",
-		       l1.pond_reachable ? "true" : "false",
-		       l1.auth_ok ? "true" : "false",
-		       vend_esc, eq_esc,
-		       l1.service_ready ? "true" : "false",
-		       l1.pon_carrier ? "true" : "false",
-		       l2_ok ? "true" : "false", l2_esc,
-		       l3_ok ? "true" : "false", (unsigned)fc->probe_tx_cnt, ctrl_s);
-		zmesh_fttr_adopt_close(fc);
-		free(fc);
+		rc = run_fttr_probe_once(ag, bridge, verbose);
 		free(ag);
-		return 0;
+		return rc;
 	}
 
 	rc = run_daemon_loop(ag, bridge, udp_port, ctrl_ip, no_preempt, detach_bg,

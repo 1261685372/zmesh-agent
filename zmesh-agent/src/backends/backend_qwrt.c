@@ -103,6 +103,7 @@ struct zmesh_qwrt_state {
 	char                         tx_cli_abs[256];
 	char                         tx_ctl_abs[256];
 	char                         tx_mtk_abs[256];
+	char                         tx_glob_abs[256];
 	uint8_t                      fdb_scratch[256];
 	struct qwrt_l1_raw_idx       l1_raw[4];
 	struct qwrt_mtk_slot         mtk_slots[ZMESH_MAX_RADIOS];
@@ -2332,7 +2333,6 @@ prepare_2pc_transaction(uint32_t tx_id,
 {
 	const char *wdir = qwrt_work_dir();
 	char tx_dir[160], tmp_path[224], conf_rel[96], conf_abs[256], ctrl_abs[256];
-	char glob_rel[96], glob_abs[256];
 	bool miwifi = qwrt_path_exists("/usr/sbin/cab_meshd");
 	size_t off = 0U, i;
 	int n;
@@ -2358,8 +2358,8 @@ prepare_2pc_transaction(uint32_t tx_id,
 		     g_qwrt.sysroot);
 	if (n > 0)
 		off = (size_t)n;
-	(void)snprintf(glob_rel, sizeof(glob_rel), "%s/hostapd/global", bi->wpad_varrun);
-	if (!qwrt_path(glob_abs, sizeof(glob_abs), glob_rel))
+	(void)snprintf(conf_rel, sizeof(conf_rel), "%s/hostapd/global", bi->wpad_varrun);
+	if (!qwrt_path(g_qwrt.tx_glob_abs, sizeof(g_qwrt.tx_glob_abs), conf_rel))
 		return ZMESH_ERR_IO;
 	if (g_qwrt.persist_uci && qwrt_path_exists("/etc/config/wireless")) {
 		if (!qwrt_path(conf_abs, sizeof(conf_abs), "/etc/config/wireless"))
@@ -2402,8 +2402,8 @@ prepare_2pc_transaction(uint32_t tx_id,
 					     "  if [ \"$(wpa_cli -g \"%s\" raw ADD \"bss_config=%s:%s\")\" = OK ]; then\n"
 					     "    ip link set dev \"%s\" master \"%s\" && ip link set dev \"%s\" up || failed=1\n"
 					     "  else failed=1; fi\nelse failed=1; fi\n",
-					     tmp_path, conf_abs, glob_abs, r->ifname,
-					     glob_abs, r->ifname, conf_abs,
+					     tmp_path, conf_abs, g_qwrt.tx_glob_abs, r->ifname,
+					     g_qwrt.tx_glob_abs, r->ifname, conf_abs,
 					     r->ifname, qwrt_bridge(), r->ifname);
 			} else {
 				n = snprintf(g_qwrt.script_scratch + off,
