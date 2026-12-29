@@ -135,8 +135,18 @@ static void test_t1_ieee1905_standard_tlvs_and_wsc(void)
 	assert(ZMESH_1905_BAND_6G            == 0x04U);
 
 	/* Counter-proof Bug #2: WSC M1 contains 0x85 Basic Caps + 0x11 WSC TLV + M2 decrypts */
-	assert(zmesh_wsc_build_m1_cmdu(&enr, al, ruid, 7U, NULL,
-				       m1_cmdu, sizeof(m1_cmdu), &m1_len) == ZMESH_OK);
+	{
+		struct zmesh_radio_ir m1_rad;
+		memset(&m1_rad, 0, sizeof(m1_rad));
+		memcpy(m1_rad.ruid, ruid, 6U);
+		m1_rad.band = 1U;
+		m1_rad.valid = ZMESH_RV_STATE;
+		m1_rad.max_txpower = 23;
+		m1_rad.modes = ZMESH_MODE_BIT(ZMESH_GEN_HE, 0U) | ZMESH_MODE_BIT(ZMESH_GEN_HE, 2U);
+		m1_rad.chans = 0x7FULL;
+		assert(zmesh_wsc_build_m1_cmdu(&enr, al, ruid, &m1_rad, 7U, NULL,
+					       m1_cmdu, sizeof(m1_cmdu), &m1_len) == ZMESH_OK);
+	}
 	assert(zmesh_cmdu_parse(m1_cmdu, m1_len, &hdr, &tlvs) == ZMESH_OK);
 	assert(hdr.msg_type == ZMESH_CMDU_AP_AUTOCFG_WSC);
 	bc_tlv  = zmesh_tlv_find(&tlvs, ZMESH_TLV_AP_RADIO_BASIC_CAPS);
@@ -216,8 +226,8 @@ static void test_t2_zwrt_backend_probe_apply_rollback(const char *root)
 	assert(zmesh_agent_select_backend(&ag, "zwrt") == ZMESH_OK);
 	assert(zmesh_agent_refresh_telemetry(&ag) == ZMESH_OK);
 	assert(ag.radio_count == 2U);
-	assert(ag.radios[0].band == 0U && ag.radios[0].bw_mhz == 40U);
-	assert(ag.radios[1].band == 1U && ag.radios[1].bw_mhz == 160U);
+	assert(ag.radios[0].band == 0U && ag.radios[0].cfg_width == 40U);
+	assert(ag.radios[1].band == 1U && ag.radios[1].cfg_width == 160U);
 	assert(strcmp(ag.model, "ZTE G7615AV5") == 0);
 
 	memset(&intent, 0, sizeof(intent));

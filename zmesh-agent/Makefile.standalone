@@ -3,13 +3,11 @@
 # AArch64 musl cross-compilation for zmesh-agent (EasyMesh R2 + WSC + ZMesh-Ext v1).
 #
 # Build knobs:
-#   ZMESH_MOD_ZWRT=1 (default) — include standard OpenWrt (mac80211/UCI/ubus/hostapd) backend
 #   ZMESH_MOD_QWRT=1 (default) — include unified `qwrt` layer (QCOM QSDK12 + MTK mtwifi/DBDC + AN7581)
-#   ZMESH_MOD_ZWRT=0 ZMESH_MOD_QWRT=0 — build pure 0-preset-backend base
+#   ZMESH_MOD_QWRT=0           — build pure 0-preset-backend base
 #   ZMESH_NO_WSC=1             — strip WSC M1-M2 DH-1536/AES-CBC
 
 CC                  ?= clang
-ZMESH_MOD_ZWRT      ?= 1
 ifdef ZMESH_MOD_QWRT_QCOM
   ZMESH_MOD_QWRT    ?= $(ZMESH_MOD_QWRT_QCOM)
 else
@@ -21,9 +19,6 @@ CFLAGS              := $(BASE_CFLAGS)
 ifeq ($(ZMESH_NO_WSC),1)
   CFLAGS            += -DZMESH_NO_WSC
 endif
-ifeq ($(ZMESH_MOD_ZWRT),1)
-  CFLAGS            += -DZMESH_AGENT_MOD_ZWRT
-endif
 ifeq ($(ZMESH_MOD_QWRT),1)
   CFLAGS            += -DZMESH_AGENT_MOD_QWRT
 endif
@@ -31,9 +26,8 @@ endif
 SAN_FLAGS           := -fsanitize=address,undefined
 BUILD_DIR           ?= /tmp/zmesh-agent-build
 
-CROSS_PREFIX        ?= aarch64-openwrt-linux-musl-
 STAGING_DIR         ?=
-CROSS_ENV           := $(if $(STAGING_DIR),STAGING_DIR=$(STAGING_DIR))
+CROSS_PREFIX        ?= aarch64-openwrt-linux-musl-
 TARGET_CC           := $(CROSS_PREFIX)gcc
 TARGET_STRIP        := $(CROSS_PREFIX)strip
 TARGET_SIZE         := $(CROSS_PREFIX)size
@@ -51,22 +45,29 @@ BASE_SRCS := \
 	src/agent/zmesh_agent_core.c \
 	src/agent/zmesh_agent_modules.c \
 	src/agent/zmesh_agent_net.c \
-	src/agent/zmesh_fttr_adopt.c
+	src/agent/zmesh_fttr_adopt.c \
+	src/agent/zmesh_onboard_fsm.c
 
 QWRT_SRCS := \
 	$(BASE_SRCS) \
 	src/backends/backend_qwrt.c
 
+BH_SRCS := \
+	src/agent/zmesh_backhaul.c \
+	src/agent/zmesh_backhaul_sys.c
+
 ZWRT_SRCS := \
 	$(BASE_SRCS) \
 	src/backends/backend_zwrt.c
 
-ACTIVE_SRCS := $(BASE_SRCS)
-ifeq ($(ZMESH_MOD_ZWRT),1)
-  ACTIVE_SRCS += src/backends/backend_zwrt.c
-endif
+MIWIFI_SRCS := \
+	$(BASE_SRCS) \
+	src/backends/backend_miwifi.c
+
 ifeq ($(ZMESH_MOD_QWRT),1)
-  ACTIVE_SRCS += src/backends/backend_qwrt.c
+  ACTIVE_SRCS := $(QWRT_SRCS)
+else
+  ACTIVE_SRCS := $(BASE_SRCS)
 endif
 
 .PHONY: all bin test cross-aarch64 clean
@@ -106,45 +107,68 @@ test:
 		$(QWRT_SRCS) tests/test_qwrt_e2e.c \
 		-o $(BUILD_DIR)/tests/test_qwrt_e2e_nowsc
 	$(BUILD_DIR)/tests/test_qwrt_e2e_nowsc
-	# 7. Standard OpenWrt (mac80211/UCI/ubus) backend + optional FTTR adoption suite
+	# 7. ZWRT OpenWrt 25.12 backend + FTTR Scheme A 3-layer counter-proof suite
 	$(CC) $(BASE_CFLAGS) -DZMESH_AGENT_MOD_ZWRT $(SAN_FLAGS) \
 		$(ZWRT_SRCS) tests/test_zwrt_fttr.c \
 		-o $(BUILD_DIR)/tests/test_zwrt_fttr
 	$(BUILD_DIR)/tests/test_zwrt_fttr
-	# 8. Standard OpenWrt FT-SAE & SubType 0x0B (802.11r r0kh/r1kh + 2PC disarm) suite
-	$(CC) $(BASE_CFLAGS) -DZMESH_AGENT_MOD_ZWRT $(SAN_FLAGS) \
-		$(ZWRT_SRCS) tests/test_zwrt_ft_sae.c \
-		-o $(BUILD_DIR)/tests/test_zwrt_ft_sae
-	$(BUILD_DIR)/tests/test_zwrt_ft_sae
-	# 9. Standard OpenWrt STA collection & reporting suite
+	$(CC) $(CFLAGS) $(SAN_FLAGS) -DZMESH_AGENT_MOD_ZWRT \
+		src/common/zmesh_common.c src/common/zmesh_crypto.c src/common/zmesh_1905.c \
+		src/backends/backend_zwrt.c tests/test_zwrt_ac_m3.c \
+		-o $(BUILD_DIR)/tests/test_zwrt_ac_m3
+	$(BUILD_DIR)/tests/test_zwrt_ac_m3
+	# 8. ZWRT Wi-Fi clients: iw station dump in the daemon, radio netdev names
 	$(CC) $(BASE_CFLAGS) -DZMESH_AGENT_MOD_ZWRT $(SAN_FLAGS) \
 		$(BASE_SRCS) tests/test_zwrt_stas.c \
 		-o $(BUILD_DIR)/tests/test_zwrt_stas
 	$(BUILD_DIR)/tests/test_zwrt_stas
+	# 9. Wireless backhaul: simulated slaves (all hosts), then a real bridge in a Linux netns
+	$(CC) $(BASE_CFLAGS) -DZMESH_AGENT_MOD_ZWRT $(SAN_FLAGS) \
+		$(ZWRT_SRCS) src/agent/zmesh_backhaul.c tests/test_backhaul.c \
+		-o $(BUILD_DIR)/tests/test_backhaul
+	$(BUILD_DIR)/tests/test_backhaul
+ifeq ($(shell uname -s),Linux)
+	$(CC) $(BASE_CFLAGS) -DZMESH_AGENT_MOD_ZWRT $(SAN_FLAGS) \
+		$(ZWRT_SRCS) $(BH_SRCS) tests/test_backhaul_netns.c \
+		-o $(BUILD_DIR)/tests/test_backhaul_netns
+	$(BUILD_DIR)/tests/test_backhaul_netns
+else
+	@echo "[SKIP] test_backhaul_netns: Linux AF_NETLINK/netns only (verified via cross-aarch64)"
+endif
+	# 10. 5-State anti-force-takeover onboarding FSM & WPS/Mesh button window suite
+	$(CC) $(BASE_CFLAGS) $(SAN_FLAGS) $(BASE_SRCS) tests/test_onboard_fsm_m1.c \
+		-o $(BUILD_DIR)/tests/test_onboard_fsm_m1
+	$(BUILD_DIR)/tests/test_onboard_fsm_m1
+	# 11. Xiaomi MiWiFi / XiaoQiang OS (QCA + MTK dual-stack) digital-twin suite
+	$(CC) $(BASE_CFLAGS) -DZMESH_AGENT_MOD_MIWIFI $(SAN_FLAGS) \
+		$(MIWIFI_SRCS) tests/test_miwifi_twin_m4.c -lpthread \
+		-o $(BUILD_DIR)/tests/test_miwifi_twin_m4
+	$(BUILD_DIR)/tests/test_miwifi_twin_m4
 
 cross-aarch64:
-	@mkdir -p $(BUILD_DIR)/aarch64/su_full $(BUILD_DIR)/aarch64/su_nowsc
-	@for f in $(ACTIVE_SRCS) src/agent/zmesh_agent_main.c; do \
+	@mkdir -p $(BUILD_DIR)/aarch64/su_full $(BUILD_DIR)/aarch64/su_nowsc $(BUILD_DIR)/aarch64/su_zwrt
+	@for f in $(QWRT_SRCS) src/backends/backend_miwifi.c src/agent/zmesh_agent_main.c; do \
 		b=$$(basename "$$f" .c); \
-		$(CROSS_ENV) \
-			$(TARGET_CC) $(TARGET_CFLAGS) \
-			$(if $(filter 1,$(ZMESH_MOD_ZWRT)),-DZMESH_AGENT_MOD_ZWRT) \
-			$(if $(filter 1,$(ZMESH_MOD_QWRT)),-DZMESH_AGENT_MOD_QWRT) \
+		STAGING_DIR="$(STAGING_DIR)" \
+			$(TARGET_CC) $(TARGET_CFLAGS) -DZMESH_AGENT_MOD_QWRT -DZMESH_AGENT_MOD_MIWIFI \
 			-c "$$f" -o "$(BUILD_DIR)/aarch64/su_full/$${b}.o" || exit 1; \
-		$(CROSS_ENV) \
-			$(TARGET_CC) $(TARGET_CFLAGS) \
-			$(if $(filter 1,$(ZMESH_MOD_ZWRT)),-DZMESH_AGENT_MOD_ZWRT) \
-			$(if $(filter 1,$(ZMESH_MOD_QWRT)),-DZMESH_AGENT_MOD_QWRT) \
-			-DZMESH_NO_WSC \
+		STAGING_DIR="$(STAGING_DIR)" \
+			$(TARGET_CC) $(TARGET_CFLAGS) -DZMESH_AGENT_MOD_QWRT -DZMESH_AGENT_MOD_MIWIFI -DZMESH_NO_WSC \
 			-c "$$f" -o "$(BUILD_DIR)/aarch64/su_nowsc/$${b}.o" || exit 1; \
 	done
-	$(CROSS_ENV) \
+	@for f in src/backends/backend_zwrt.c $(BH_SRCS); do \
+		b=$$(basename "$$f" .c); \
+		STAGING_DIR="$(STAGING_DIR)" \
+			$(TARGET_CC) $(TARGET_CFLAGS) -DZMESH_AGENT_MOD_ZWRT \
+			-c "$$f" -o "$(BUILD_DIR)/aarch64/su_zwrt/$${b}.o" || exit 1; \
+	done
+	STAGING_DIR="$(STAGING_DIR)" \
 		$(TARGET_CC) $(TARGET_CFLAGS) $(BUILD_DIR)/aarch64/su_full/*.o \
 		-o $(BUILD_DIR)/aarch64/zmesh-agent.unstripped
 	cp $(BUILD_DIR)/aarch64/zmesh-agent.unstripped $(BUILD_DIR)/aarch64/zmesh-agent
 	$(TARGET_STRIP) --strip-all $(BUILD_DIR)/aarch64/zmesh-agent
 	gzip -9 -c $(BUILD_DIR)/aarch64/zmesh-agent > $(BUILD_DIR)/aarch64/zmesh-agent.gz
-	$(CROSS_ENV) \
+	STAGING_DIR="$(STAGING_DIR)" \
 		$(TARGET_CC) $(TARGET_CFLAGS) $(BUILD_DIR)/aarch64/su_nowsc/*.o \
 		-o $(BUILD_DIR)/aarch64/zmesh-agent-nowsc.unstripped
 	cp $(BUILD_DIR)/aarch64/zmesh-agent-nowsc.unstripped $(BUILD_DIR)/aarch64/zmesh-agent-nowsc

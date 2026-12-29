@@ -23,7 +23,7 @@
 | :--- | :--- | :--- |
 | **二进制体积与运行依赖** | C++14 + OpenSSL + `libnl` + 多进程守护（约 **20 MB+**），编译需 `python3/host` 与 `python-yaml/host` | 纯 POSIX C11 单一静态二进制（Stripped **~130 KiB**，Gzip **~73 KiB**），**零外部动态库依赖**、零 `dlopen`、零 `system()`/`popen()` |
 | **`wpad` 变体兼容性** | 必须移除默认 `wpad-basic-*` 并替换为完整 `wpad-openssl`/`wpad-mbedtls`/`wpad-wolfssl` | **原生兼容默认 `wpad-basic-*` 与完整 `wpad-*`**，无需替换系统无线认证栈即可接入 `zmeshd` |
-| **协议栈与扩展能力** | 仅标准 EasyMesh R2 + WSC M1–M2 | **EasyMesh R2 + WSC M1–M2（支持 `-DZMESH_NO_WSC` 裁剪）+ `ZMesh-Ext v1` (`OUI 02:5A:4D`) + UDP `19051` (`"ZM19"`) 穿透** |
+| **协议栈与扩展能力** | 仅标准 EasyMesh R2 + WSC M1–M2 | **EasyMesh R2 + WSC M1–M2（支持 `-DZMESH_NO_WSC` 裁剪）+ 统一 `ZMesh-Ext` (`OUI 02:5A:4D`, SubType `0x01..0x1F` / Capability `bits 0..25`, `zmesh_wire_defs.h` 单一真源) + UDP `19051` (`"ZM19"`) 穿透** |
 | **802.11k/v/r 无缝漫游协同** | 仅支持基础 WSC SSID/密码下发，缺少跨节点 FT-SAE 密钥同步与漫游后残留清理 | 原生支持 **802.11k `0x0A` exact-SSID 邻区注入**、**802.11r `0x0B` 确定性 `HMAC-SHA256` FT-SAE `r0kh`/`r1kh` 下发与退化清理**、**802.11v BTM 引导**、**`0x09 ROAM_FLUSH` FDB 与幽灵 STA 即时清理** |
 | **配置变更安全性与防失联** | 直接写入配置并热重载，异常配置或断电易导致无线失联 | **脱离式 `setsid()` 2PC 死人开关自动回滚** + `/etc/zte-mesh-net-pending` 断电自恢复哨兵 + `--dry-run-intent` 零副作用预演 |
 | **配置范围（多网与单机覆写）** | 仅基础主 SSID 同步 | 完整 Canonical IR 增量同步：主网、双频合一、Guest/IoT 多 SSID、MAC ACL、按节点射频信道/功率/禁用覆写 |

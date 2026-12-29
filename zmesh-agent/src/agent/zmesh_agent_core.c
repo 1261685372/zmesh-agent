@@ -19,14 +19,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static void agent_close_inherited_fds(void)
-{
-	int fd;
-
-	for (fd = 3; fd < 64; ++fd)
-		(void)close(fd);
-}
-
 static void read_first_line(const char *path, char *out, size_t out_sz)
 {
 	int fd;
@@ -66,7 +58,6 @@ void zmesh_agent_init(struct zmesh_agent_ctx *ag,
 	if (!ag)
 		return;
 	memset(ag, 0, sizeof(*ag));
-	zmesh_read_os_version(ag->fw_ver, sizeof(ag->fw_ver));
 	ag->al_mac[0] = 0x02U;
 	ag->al_mac[1] = 0x5AU;
 	ag->al_mac[2] = 0x4DU;
@@ -88,6 +79,7 @@ void zmesh_agent_init(struct zmesh_agent_ctx *ag,
 		memcpy(ag->al_mac, parsed_mac, 6U);
 
 	read_first_line("/proc/sys/kernel/hostname", ag->dev_name, sizeof(ag->dev_name));
+	zmesh_read_os_version(ag->fw_ver, sizeof(ag->fw_ver));
 }
 
 void zmesh_agent_set_psk(struct zmesh_agent_ctx *ag,
@@ -187,6 +179,28 @@ static const struct zmesh_agent_backend_ops *active_ops(const struct zmesh_agent
 	return zmesh_agent_find_backend(ag, ag->active_backend);
 }
 
+static void count_radio_stas(struct zmesh_agent_ctx *ag)
+{
+	size_t i, j;
+	uint8_t k;
+
+	for (i = 0U; i < ag->radio_count; ++i) {
+		struct zmesh_radio_ir *r = &ag->radios[i];
+
+		if ((r->valid & ZMESH_RV_STATE) == 0U || !r->up)
+			continue;
+		r->sta_count = 0U;
+		r->valid |= ZMESH_RV_STA;
+		for (j = 0U; j < ag->sta_count; ++j) {
+			bool here = memcmp(ag->stas[j].bssid, r->bssid, 6U) == 0;
+
+			for (k = 0U; k < r->extra_count && !here; ++k)
+				here = memcmp(ag->stas[j].bssid, r->extra[k].bssid, 6U) == 0;
+			r->sta_count = (uint16_t)(r->sta_count + (here ? 1U : 0U));
+		}
+	}
+}
+
 zmesh_err_t zmesh_agent_refresh_telemetry(struct zmesh_agent_ctx *ag)
 {
 	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
@@ -198,12 +212,23 @@ zmesh_err_t zmesh_agent_refresh_telemetry(struct zmesh_agent_ctx *ag)
 		return ZMESH_ERR_UNSUPPORTED;
 
 	if (ops->probe_radios) {
-		size_t rcnt = 0U;
+		size_t rcnt = 0U, i;
+		uint8_t was_up = 0U;
+
+		for (i = 0U; i < ag->radio_count; ++i)
+			was_up |= ag->radios[i].up ? (uint8_t)(1U << i) : 0U;
 		rc = ops->probe_radios(ag->radios, ZMESH_MAX_RADIOS, &rcnt,
 				       ag->vendor, sizeof(ag->vendor),
 				       ag->model, sizeof(ag->model));
 		if (rc == ZMESH_OK)
 			ag->radio_count = rcnt;
+		/* A new hostapd interface starts without the 802.11k neighbour list */
+		for (i = 0U; i < ag->radio_count && ag->rx_nr_count > 0U; ++i) {
+			if (!ag->radios[i].up || (was_up & (1U << i)) != 0U)
+				continue;
+			ag->nr_due    = true;
+			ag->nr_due_ms = zmesh_mono_ms() + 3000ULL;
+		}
 	} else if (ops->probe_radio) {
 		memset(&ag->radios[0], 0, sizeof(ag->radios[0]));
 		rc = ops->probe_radio(&ag->radios[0]);
@@ -220,8 +245,11 @@ zmesh_err_t zmesh_agent_refresh_telemetry(struct zmesh_agent_ctx *ag)
 
 	if (ops->collect_stas) {
 		size_t scnt = 0U;
-		if (ops->collect_stas(ag->stas, ZMESH_MAX_AGENT_STAS, &scnt) == ZMESH_OK)
+		/* On an error the list stays: nobody left because of it */
+		if (ops->collect_stas(ag->stas, ZMESH_MAX_AGENT_STAS, &scnt) == ZMESH_OK) {
 			ag->sta_count = scnt;
+			count_radio_stas(ag);
+		}
 	}
 	if (ops->probe_ports) {
 		size_t pcnt = 0U;
@@ -350,10 +378,12 @@ zmesh_err_t zmesh_agent_apply_intent(struct zmesh_agent_ctx *ag,
 		ag->controller_new = false;
 		ag->config_due = false;
 		sync_global_uci(ag, intent);
+		/* A reload takes the 802.11k neighbour list away from hostapd */
+		if (ag->rx_nr_count > 0U && !(log_buf && strstr(log_buf, "idempotent"))) {
+			ag->nr_due    = true;
+			ag->nr_due_ms = zmesh_mono_ms() + 15000ULL;
+		}
 		(void)zmesh_agent_refresh_telemetry(ag);
-		if (ag->rx_nr_count > 0U)
-			(void)zmesh_agent_sync_neighbors(ag, ag->rx_nr_entries,
-							 ag->rx_nr_count, NULL, 0U);
 	}
 	return rc;
 }
@@ -375,6 +405,21 @@ zmesh_err_t zmesh_agent_confirm_2pc(struct zmesh_agent_ctx *ag, uint32_t tx_id,
 			(void)snprintf(ag->last_log, sizeof(ag->last_log), "%s", log_buf);
 	}
 	return rc;
+}
+
+/*
+ * The controller sent something newer than the change its 2PC still waits for:
+ * it got through that change. Left pending, its deadman would bring back the
+ * config from before both.
+ */
+static void confirm_pending(struct zmesh_agent_ctx *ag)
+{
+	char cbuf[64] = "";
+
+	if (!ag->pending_2pc_armed)
+		return;
+	(void)zmesh_agent_confirm_2pc(ag, ag->pending_tx_id, cbuf, sizeof(cbuf));
+	ag->pending_2pc_armed = false;
 }
 
 static void resolve_roam_ifname(struct zmesh_agent_ctx *ag,
@@ -457,32 +502,14 @@ zmesh_err_t zmesh_agent_sync_neighbors(struct zmesh_agent_ctx *ag,
 	if (!ops || !ops->sync_neighbors)
 		return ZMESH_ERR_UNSUPPORTED;
 	rc = ops->sync_neighbors(entries, count, log_buf, log_sz);
+	/* An AP that is not up yet has not taken it: again later */
+	ag->nr_due    = (rc != ZMESH_OK && count > 0U);
+	ag->nr_due_ms = zmesh_mono_ms() + 5000ULL;
 	if (rc == ZMESH_OK) {
 		ag->nr_syncs_applied++;
 		if (log_buf && log_sz > 0U && log_buf[0])
 			(void)snprintf(ag->last_log, sizeof(ag->last_log), "%s", log_buf);
 	}
-	return rc;
-}
-
-zmesh_err_t zmesh_agent_apply_radio_cfg(struct zmesh_agent_ctx *ag,
-					const struct zmesh_ext_radio_cfg_msg *cfg,
-					char *log_buf, size_t log_sz)
-{
-	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
-	zmesh_err_t rc;
-
-	if (!ag || !cfg)
-		return ZMESH_ERR_INVAL;
-	if (!ops || !ops->apply_radio_cfg) {
-		if (log_buf && log_sz > 0U)
-			(void)snprintf(log_buf, log_sz,
-				       "radio_cfg: backend op missing");
-		return ZMESH_ERR_UNSUPPORTED;
-	}
-	rc = ops->apply_radio_cfg(cfg, log_buf, log_sz);
-	if (log_buf && log_sz > 0U && log_buf[0])
-		(void)snprintf(ag->last_log, sizeof(ag->last_log), "%s", log_buf);
 	return rc;
 }
 
@@ -506,6 +533,131 @@ zmesh_err_t zmesh_agent_rollback(struct zmesh_agent_ctx *ag, uint32_t tx_id,
 	if (rc == ZMESH_OK)
 		ag->rollbacks_run++;
 	return rc;
+}
+
+zmesh_err_t zmesh_agent_apply_radio_cfg(struct zmesh_agent_ctx *ag, uint8_t band,
+					uint8_t channel, int8_t txpower_dbm,
+					const char *htmode, bool disabled,
+					char *log_buf, size_t log_sz)
+{
+	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
+	zmesh_err_t rc;
+
+	if (!ag)
+		return ZMESH_ERR_INVAL;
+	if (!ops || !ops->apply_radio_cfg)
+		return ZMESH_ERR_UNSUPPORTED;
+	rc = ops->apply_radio_cfg(band, channel, txpower_dbm, htmode, disabled,
+				  log_buf, log_sz);
+	if (log_buf && log_sz > 0U && log_buf[0])
+		(void)snprintf(ag->last_log, sizeof(ag->last_log), "%s", log_buf);
+	return rc;
+}
+
+zmesh_err_t zmesh_agent_apply_ext_radio_cfg(struct zmesh_agent_ctx *ag,
+					    const struct zmesh_ext_radio_cfg_msg *cfg,
+					    char *log_buf, size_t log_sz)
+{
+	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
+	zmesh_err_t rc;
+
+	if (!ag || !cfg)
+		return ZMESH_ERR_INVAL;
+	if (!ops || !ops->apply_ext_radio_cfg)
+		return ZMESH_ERR_UNSUPPORTED;
+	rc = ops->apply_ext_radio_cfg(cfg, log_buf, log_sz);
+	if (log_buf && log_sz > 0U && log_buf[0])
+		(void)snprintf(ag->last_log, sizeof(ag->last_log), "%s", log_buf);
+	return rc;
+}
+
+zmesh_err_t zmesh_agent_setup_bsta(struct zmesh_agent_ctx *ag, uint8_t band,
+				   const char *ssid, const char *passphrase,
+				   uint8_t akm_mask, const uint8_t target_bssid[6],
+				   uint8_t channel, char *log_buf, size_t log_sz)
+{
+	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
+
+	if (!ag)
+		return ZMESH_ERR_INVAL;
+	if (!ops || !ops->setup_bsta)
+		return ZMESH_ERR_UNSUPPORTED;
+	return ops->setup_bsta(band, ssid, passphrase, akm_mask, target_bssid,
+			       channel, log_buf, log_sz);
+}
+
+zmesh_err_t zmesh_agent_set_bsta_enabled(struct zmesh_agent_ctx *ag, bool enabled,
+					 char *log_buf, size_t log_sz)
+{
+	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
+
+	if (!ag)
+		return ZMESH_ERR_INVAL;
+	if (!ops || !ops->set_bsta_enabled)
+		return ZMESH_ERR_UNSUPPORTED;
+	return ops->set_bsta_enabled(enabled, log_buf, log_sz);
+}
+
+zmesh_err_t zmesh_agent_adopt_wan_bridge(struct zmesh_agent_ctx *ag,
+					 const char *wan_ifname, uint16_t deadman_sec,
+					 char *log_buf, size_t log_sz)
+{
+	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
+	zmesh_err_t rc;
+
+	if (!ag)
+		return ZMESH_ERR_INVAL;
+	if (!ops || !ops->adopt_wan_bridge)
+		return ZMESH_ERR_UNSUPPORTED;
+	rc = ops->adopt_wan_bridge(wan_ifname, deadman_sec, log_buf, log_sz);
+	if (log_buf && log_sz > 0U && log_buf[0])
+		(void)snprintf(ag->last_log, sizeof(ag->last_log), "%s", log_buf);
+	return rc;
+}
+
+zmesh_err_t zmesh_agent_restore_standalone(struct zmesh_agent_ctx *ag,
+					   char *log_buf, size_t log_sz)
+{
+	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
+	zmesh_err_t rc;
+
+	if (!ag)
+		return ZMESH_ERR_INVAL;
+	if (!ops || !ops->restore_standalone)
+		return ZMESH_ERR_UNSUPPORTED;
+	rc = ops->restore_standalone(log_buf, log_sz);
+	if (rc == ZMESH_OK)
+		zmesh_agent_release_controller(ag);
+	if (log_buf && log_sz > 0U && log_buf[0])
+		(void)snprintf(ag->last_log, sizeof(ag->last_log), "%s", log_buf);
+	return rc;
+}
+
+zmesh_err_t zmesh_agent_set_led(struct zmesh_agent_ctx *ag, uint8_t mode,
+				uint16_t duration_sec, char *log_buf, size_t log_sz)
+{
+	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
+
+	if (!ag)
+		return ZMESH_ERR_INVAL;
+	if (!ops || !ops->set_led)
+		return ZMESH_ERR_UNSUPPORTED;
+	return ops->set_led(mode, duration_sec, log_buf, log_sz);
+}
+
+zmesh_err_t zmesh_agent_exec_node_ctrl(struct zmesh_agent_ctx *ag, uint8_t cmd,
+				       const char *arg1, const char *arg2,
+				       char *log_buf, size_t log_sz)
+{
+	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
+
+	if (!ag)
+		return ZMESH_ERR_INVAL;
+	if (cmd == ZMESH_NODE_CMD_UNBIND_RESTORE && ops && ops->restore_standalone)
+		return zmesh_agent_restore_standalone(ag, log_buf, log_sz);
+	if (!ops || !ops->exec_node_ctrl)
+		return ZMESH_ERR_UNSUPPORTED;
+	return ops->exec_node_ctrl(cmd, arg1, arg2, log_buf, log_sz);
 }
 
 /*
@@ -596,6 +748,26 @@ bool zmesh_agent_search_due(const struct zmesh_agent_ctx *ag, uint64_t now_ms)
 	return zmesh_agent_needs_search(ag) && now_ms >= ag->wsc_inflight_until_ms;
 }
 
+/*
+ * Radio settings of the last M2 that could not be checked then: the controller
+ * has no reason to send them again. Same way as an M2, the names stay.
+ */
+static void apply_waiting_radio_cfg(struct zmesh_agent_ctx *ag, uint64_t now_ms)
+{
+	static struct zmesh_intent_ir in;
+	char log_buf[160] = "";
+	zmesh_err_t rc;
+
+	in = ag->current_intent;
+	in.band_mask = ZMESH_BAND_NONE;
+	rc = zmesh_agent_apply_intent(ag, &in, log_buf, sizeof(log_buf));
+	if (rc == ZMESH_OK)
+		(void)zmesh_agent_confirm_2pc(ag, in.tx_id, NULL, 0U);
+	else if (rc == ZMESH_ERR_IO || active_ops(ag)->radio_cfg_due())
+		set_config_due(ag, now_ms); /* and not again in every tick */
+	zmesh_wipe_secret(&in, sizeof(in));
+}
+
 void zmesh_agent_tick(struct zmesh_agent_ctx *ag, uint64_t now_ms)
 {
 	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
@@ -613,6 +785,12 @@ void zmesh_agent_tick(struct zmesh_agent_ctx *ag, uint64_t now_ms)
 	if (ag->config_due && now_ms > ag->config_due_ms &&
 	    now_ms - ag->config_due_ms >= ZMESH_AGENT_CONFIG_DUE_MS)
 		ag->config_due = false;
+	if (ag->nr_due && now_ms >= ag->nr_due_ms)
+		(void)zmesh_agent_sync_neighbors(ag, ag->rx_nr_entries, ag->rx_nr_count, NULL, 0U);
+	if (ag->configured && !ag->controller_new && !ag->config_due && !ag->pending_2pc_armed &&
+	    ag->current_intent.radio_cfg.present && ops && ops->radio_cfg_due &&
+	    ops->radio_cfg_due())
+		apply_waiting_radio_cfg(ag, now_ms);
 	/* Auto-expire 0x8016 temporary deny-ACL entries (FG-MIR-029 <= 30s safety) */
 	for (i = 0U; i < ZMESH_AGENT_MAX_ACL_BLOCKS; ++i) {
 		struct zmesh_acl_block_slot *s = &ag->acl_blocks[i];
@@ -628,68 +806,12 @@ void zmesh_agent_tick(struct zmesh_agent_ctx *ag, uint64_t now_ms)
 
 /* ---------------- Dual-Mode Protocol Engine ---------------- */
 
-static bool agent_led_name_exempt(const char *nm)
-{
-	if (!nm)
-		return true;
-	if (strstr(nm, "los"))
-		return true;
-	if (strncmp(nm, "red:", 4U) == 0)
-		return true;
-	return false;
-}
-
-static bool agent_panel_leds_state(bool *has_leds_out)
-{
-	DIR *d = opendir("/sys/class/leds");
-	struct dirent *de;
-	bool found = false, any_on = false;
-
-	if (has_leds_out)
-		*has_leds_out = false;
-	if (!d)
-		return false;
-	while ((de = readdir(d)) != NULL) {
-		char path[160], buf[24];
-		FILE *fp;
-		if (de->d_name[0] == '.' || agent_led_name_exempt(de->d_name))
-			continue;
-		(void)snprintf(path, sizeof(path), "/sys/class/leds/%.60s/brightness",
-			       de->d_name);
-		fp = fopen(path, "r");
-		if (!fp)
-			continue;
-		found = true;
-		if (fgets(buf, sizeof(buf), fp) && atoi(buf) > 0)
-			any_on = true;
-		(void)fclose(fp);
-		if (any_on)
-			break;
-	}
-	closedir(d);
-	if (has_leds_out)
-		*has_leds_out = found;
-	return any_on;
-}
-
-static bool agent_has_panel_leds(void)
-{
-	bool has_leds = false;
-	(void)agent_panel_leds_state(&has_leds);
-	return has_leds;
-}
-
-static bool agent_has_fw_upgrade(void)
-{
-	if (access("/sbin/sysupgrade", X_OK) != 0)
-		return false;
-	return access("/usr/bin/wget", X_OK) == 0 ||
-	       access("/usr/bin/uclient-fetch", X_OK) == 0 ||
-	       access("/usr/bin/curl", X_OK) == 0;
-}
+#include "zmesh_agent_node_cmds.inc"
 
 uint32_t zmesh_agent_local_ext_caps(const struct zmesh_agent_ctx *ag)
 {
+	const struct zmesh_agent_backend_ops *ops =
+		ag ? zmesh_agent_find_backend(ag, ag->active_backend) : NULL;
 	uint32_t caps = ZMESH_EXT_CAP_EASYMESH_R2 |
 			ZMESH_EXT_CAP_IR_DELTA |
 			ZMESH_EXT_CAP_2PC_ROLLBACK |
@@ -698,7 +820,6 @@ uint32_t zmesh_agent_local_ext_caps(const struct zmesh_agent_ctx *ag)
 			ZMESH_EXT_CAP_UDP_FALLBACK |
 			ZMESH_EXT_CAP_REBOOT;
 
-	(void)ag;
 	{
 		bool has_leds = false;
 		bool leds_on = agent_panel_leds_state(&has_leds);
@@ -711,17 +832,73 @@ uint32_t zmesh_agent_local_ext_caps(const struct zmesh_agent_ctx *ag)
 	}
 	if (agent_has_fw_upgrade())
 		caps |= ZMESH_EXT_CAP_FW_UPGRADE;
-	{
-		const struct zmesh_agent_backend_ops *ops = active_ops(ag);
-		if (ops && ops->req_beacon)
-			caps |= ZMESH_EXT_CAP_BEACON_REPORT;
-	}
+	if (ops && ops->req_beacon)
+		caps |= ZMESH_EXT_CAP_BEACON_REPORT;
+
 #ifndef ZMESH_NO_WSC
 	/* Each WSC TLV of an M2 is applied to the radios of its RF Bands */
 	caps |= ZMESH_EXT_CAP_WSC_M1M2 | ZMESH_EXT_CAP_WSC_PER_BAND;
+	if (ops && ops->mac_acl)
+		caps |= ZMESH_EXT_CAP_ACL;
+	if (ag && ag->backhaul_capable)
+		caps |= ZMESH_EXT_CAP_BACKHAUL;
+	if (ops && ops->radio_cfg)
+		caps |= ZMESH_EXT_CAP_RADIO_CFG;
 #endif
+	if (ops) {
+		if (ops->apply_radio_cfg)
+			caps |= ZMESH_EXT_CAP_RADIO_CFG;
+		if (ops->setup_bsta)
+			caps |= ZMESH_EXT_CAP_BSTA_CFG;
+		if (ops->adopt_wan_bridge)
+			caps |= ZMESH_EXT_CAP_WAN_ADOPT;
+		if (ops->set_led)
+			caps |= ZMESH_EXT_CAP_LED_CTRL;
+		if (ops->exec_node_ctrl || ops->restore_standalone)
+			caps |= ZMESH_EXT_CAP_NODE_CTRL;
+		if (ops->apply_ac_vap_plan)
+			caps |= ZMESH_EXT_CAP_8021Q_VAP;
+		if (ops->apply_ac_port_vlan)
+			caps |= ZMESH_EXT_CAP_PORT_VLAN;
+		if (ops->apply_ac_qos_limit)
+			caps |= ZMESH_EXT_CAP_QOS_RATELIMIT;
+	}
 	return caps;
 }
+
+#ifndef ZMESH_NO_WSC
+/*
+ * 802.11k/v/r of an M2: from the radio settings extension, else as they are
+ * known here, else (agent restarted) as the config has them. A first M2 on a
+ * fresh unit keeps the defaults until the controller syncs its policy.
+ */
+static void m2_roam_policy(const struct zmesh_agent_ctx *ag,
+			   const struct zmesh_agent_backend_ops *ops,
+			   struct zmesh_intent_ir *intent)
+{
+	const struct zmesh_radio_cfg_set *rs = &ag->wsc.rcfg;
+	static struct zmesh_intent_ir old;
+
+	if (rs->present && (rs->policy & ZMESH_ROAM_VALID) != 0U) {
+		intent->roam_11k = (rs->policy & ZMESH_ROAM_11K) != 0U;
+		intent->roam_11v = (rs->policy & ZMESH_ROAM_11V) != 0U;
+		intent->roam_11r = (rs->policy & ZMESH_ROAM_11R) != 0U;
+		intent->mdid     = rs->mdid;
+		return;
+	}
+	memset(&old, 0, sizeof(old));
+	if (ag->configured)
+		old = ag->current_intent;
+	else if (!ops || !ops->load_roam || !ops->load_roam(&old))
+		return;
+	intent->roam_11k = old.roam_11k;
+	intent->roam_11v = old.roam_11v;
+	intent->roam_11r = old.roam_11r;
+	if (old.mdid != 0U)
+		intent->mdid = old.mdid;
+	zmesh_wipe_secret(&old, sizeof(old));
+}
+#endif
 
 static void fill_local_ext_caps(const struct zmesh_agent_ctx *ag,
 				struct zmesh_ext_caps_msg *out)
@@ -746,7 +923,13 @@ static void fill_local_telemetry(const struct zmesh_agent_ctx *ag,
 	memset(tel, 0, sizeof(*tel));
 	tel->radio_count = (uint8_t)ag->radio_count;
 	tel->sta_count   = (uint8_t)ag->sta_count;
-	tel->chan_util   = 10U;
+	/* The busiest channel in percent, 0 while nothing is measured */
+	for (i = 0U; i < ag->radio_count; ++i) {
+		uint8_t pct = (uint8_t)(((uint16_t)ag->radios[i].util * 100U + 127U) / 255U);
+
+		if ((ag->radios[i].valid & ZMESH_RV_UTIL) != 0U && pct > tel->chan_util)
+			tel->chan_util = pct;
+	}
 	for (i = 0U; i < ag->sta_count; ++i) {
 		if (ag->stas[i].rcpi > 0U && ag->stas[i].rcpi < min_rcpi)
 			min_rcpi = ag->stas[i].rcpi;
@@ -805,9 +988,6 @@ static void check_peer_ext_upgrade(struct zmesh_agent_ctx *ag,
 	if (!p || zmesh_ext_parse_caps(p, plen, &peer_caps) != ZMESH_OK)
 		return;
 	ag->controller_ext_caps = peer_caps.caps_bitmap;
-	if (peer_caps.fw_ver[0])
-		(void)snprintf(ag->controller_fw, sizeof(ag->controller_fw), "%s",
-			       peer_caps.fw_ver);
 	if ((peer_caps.caps_bitmap & ZMESH_EXT_CAP_CONTROLLER_READY) != 0U) {
 		if (ag->proto_mode != ZMESH_PROTO_MODE_ZMESH_EXT) {
 			ag->proto_mode = ZMESH_PROTO_MODE_ZMESH_EXT;
@@ -836,17 +1016,13 @@ static void record_applied_intent(struct zmesh_agent_ctx *ag,
 	}
 }
 
-/* Apply one per-band credential block of a split-band EXT intent. Each
- * block becomes a band-scoped intent copy (band_mask = 1<<band_bit) so
- * backends only touch the matching radio and the 2.4 GHz SSID/PSK never
- * overwrites the 5 GHz configuration. noinline keeps the extra IR copy
- * out of handle_ext_vendor_cmd's stack frame. */
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
 static zmesh_err_t apply_ext_band_intent(struct zmesh_agent_ctx *ag,
 					 const struct zmesh_intent_ir *intent,
 					 uint8_t block_idx,
+					 const struct zmesh_radio_cfg_set *rcfg,
 					 char *log_buf, size_t log_sz)
 {
 	struct zmesh_intent_ir band_intent = *intent;
@@ -861,616 +1037,86 @@ static zmesh_err_t apply_ext_band_intent(struct zmesh_agent_ctx *ag,
 	(void)snprintf(band_intent.passphrase, sizeof(band_intent.passphrase),
 		       "%s", bc->passphrase);
 	band_intent.n_band_creds = 0U;
-	(void)record_applied_intent(ag, &band_intent);
+	record_applied_intent(ag, &band_intent);
+	if (rcfg)
+		ag->current_intent.radio_cfg = *rcfg;
 	return zmesh_agent_apply_intent(ag, &band_intent, log_buf, log_sz);
-}
-
-
-static bool agent_read_str_file(const char *path, char *out, size_t out_sz)
-{
-	FILE *fp;
-	size_t n;
-
-	if (!out || out_sz == 0U)
-		return false;
-	out[0] = '\0';
-	fp = fopen(path, "r");
-	if (!fp)
-		return false;
-	if (!fgets(out, (int)out_sz, fp)) {
-		fclose(fp);
-		out[0] = '\0';
-		return false;
-	}
-	fclose(fp);
-	n = strlen(out);
-	while (n > 0U && (out[n - 1U] == '\n' || out[n - 1U] == '\r'))
-		out[--n] = '\0';
-	return true;
-}
-
-static void agent_write_str_file(const char *path, const char *val)
-{
-	FILE *fp = fopen(path, "w");
-	if (!fp)
-		return;
-	if (val)
-		(void)fputs(val, fp);
-	fclose(fp);
-}
-
-static void agent_led_trigger_active(const char *name, char *out, size_t out_sz)
-{
-	char path[192], buf[192];
-	char *lb, *rb;
-
-	if (!out || out_sz == 0U)
-		return;
-	out[0] = '\0';
-	(void)snprintf(path, sizeof(path), "/sys/class/leds/%.60s/trigger", name);
-	if (!agent_read_str_file(path, buf, sizeof(buf)))
-		return;
-	lb = strchr(buf, '[');
-	rb = lb ? strchr(lb, ']') : NULL;
-	if (lb && rb && rb > lb + 1) {
-		size_t n = (size_t)(rb - lb - 1);
-		if (n >= out_sz)
-			n = out_sz - 1U;
-		memcpy(out, lb + 1, n);
-		out[n] = '\0';
-	} else {
-		(void)snprintf(out, out_sz, "%.*s", (int)(out_sz - 1U), buf);
-	}
-}
-
-static bool agent_led_attr_skip(const char *nm)
-{
-	if (!nm)
-		return true;
-	return strcmp(nm, "brightness") == 0 ||
-	       strcmp(nm, "trigger") == 0 ||
-	       strcmp(nm, "max_brightness") == 0 ||
-	       strcmp(nm, "uevent") == 0 ||
-	       strcmp(nm, "device") == 0 ||
-	       strcmp(nm, "subsystem") == 0 ||
-	       strcmp(nm, "power") == 0;
-}
-
-static void agent_led_snapshot_attr(FILE *fp, const char *led,
-				    const char *rel, const char *path, int depth)
-{
-	char val[64], *vp;
-	DIR *sd;
-	struct dirent *se;
-
-	if (depth > 2 || access(path, W_OK) != 0)
-		return;
-	if (agent_read_str_file(path, val, sizeof(val))) {
-		if (!val[0])
-			return;
-		for (vp = val; *vp; ++vp) {
-			if (*vp == '\t' || *vp == '\n' || *vp == '\r')
-				*vp = ' ';
-		}
-		fprintf(fp, "A\t%s\t%s\t%s\n", led, rel, val);
-		return;
-	}
-	/* Trigger attribute directory (e.g. usbport's ports/<port> files). */
-	sd = opendir(path);
-	if (!sd)
-		return;
-	while ((se = readdir(sd)) != NULL) {
-		char cpath[256], crel[96];
-
-		if (se->d_name[0] == '.')
-			continue;
-		(void)snprintf(cpath, sizeof(cpath), "%.160s/%.60s", path, se->d_name);
-		(void)snprintf(crel, sizeof(crel), "%.60s/%.31s", rel, se->d_name);
-		agent_led_snapshot_attr(fp, led, crel, cpath, depth + 1);
-	}
-	closedir(sd);
-}
-
-/*
- * Snapshot the complete per-LED state before turning panel LEDs off:
- *   L <led> <active-trigger> <brightness>
- *   A <led> <trigger-attribute> <value>
- * Trigger attributes (netdev device_name/link/tx/rx/interval, usbport ports,
- * etc.) are required to re-activate the original trigger correctly; writing
- * only the trigger name would leave the LED stuck at trigger=none and make
- * every LED light up on restore.
- */
-static void agent_led_snapshot_capture(const char *snap)
-{
-	DIR *d;
-	struct dirent *de;
-	FILE *fp;
-
-	if (access(snap, F_OK) == 0)
-		return;
-	fp = fopen(snap, "w");
-	if (!fp)
-		return;
-	d = opendir("/sys/class/leds");
-	if (d) {
-		while ((de = readdir(d)) != NULL) {
-			char lpath[192], ldir[192], trig[64], bright[32];
-			DIR *ad;
-			struct dirent *ae;
-
-			if (de->d_name[0] == '.' || agent_led_name_exempt(de->d_name))
-				continue;
-			(void)snprintf(lpath, sizeof(lpath),
-				       "/sys/class/leds/%.60s/brightness", de->d_name);
-			if (access(lpath, F_OK) != 0)
-				continue;
-			agent_led_trigger_active(de->d_name, trig, sizeof(trig));
-			if (!agent_read_str_file(lpath, bright, sizeof(bright)))
-				(void)snprintf(bright, sizeof(bright), "0");
-			fprintf(fp, "L\t%s\t%s\t%s\n", de->d_name,
-				trig[0] ? trig : "none", bright);
-
-			(void)snprintf(ldir, sizeof(ldir), "/sys/class/leds/%.60s", de->d_name);
-			ad = opendir(ldir);
-			if (!ad)
-				continue;
-			while ((ae = readdir(ad)) != NULL) {
-				char apath[256];
-
-				if (ae->d_name[0] == '.' || agent_led_attr_skip(ae->d_name))
-					continue;
-				(void)snprintf(apath, sizeof(apath), "%.160s/%.60s",
-					       ldir, ae->d_name);
-				agent_led_snapshot_attr(fp, de->d_name, ae->d_name,
-							apath, 0);
-			}
-			closedir(ad);
-		}
-		closedir(d);
-	}
-	fclose(fp);
-}
-
-static void agent_led_apply_all(bool on)
-{
-	DIR *d = opendir("/sys/class/leds");
-	struct dirent *de;
-
-	if (!d)
-		return;
-	while ((de = readdir(d)) != NULL) {
-		char path[192], mb[32];
-		if (de->d_name[0] == '.' || agent_led_name_exempt(de->d_name))
-			continue;
-		(void)snprintf(path, sizeof(path), "/sys/class/leds/%.60s/brightness",
-			       de->d_name);
-		if (access(path, F_OK) != 0)
-			continue;
-		(void)snprintf(path, sizeof(path),
-			       "/sys/class/leds/%.60s/max_brightness", de->d_name);
-		if (!agent_read_str_file(path, mb, sizeof(mb)) || !mb[0])
-			(void)snprintf(mb, sizeof(mb), "1");
-		(void)snprintf(path, sizeof(path), "/sys/class/leds/%.60s/trigger",
-			       de->d_name);
-		agent_write_str_file(path, "none");
-		(void)snprintf(path, sizeof(path), "/sys/class/leds/%.60s/brightness",
-			       de->d_name);
-		agent_write_str_file(path, on ? mb : "0");
-	}
-	closedir(d);
-}
-
-static bool agent_led_restore_pass(const char *snap, char tag, bool only_devname)
-{
-	FILE *fp = fopen(snap, "r");
-	char line[256];
-
-	if (!fp)
-		return false;
-	while (fgets(line, sizeof(line), fp)) {
-		char name[64], key[64], val[64], path[192];
-		int n;
-
-		if (tag == 'L')
-			n = sscanf(line, "L\t%63[^\t]\t%63[^\t]\t%63[^\n]",
-				   name, key, val);
-		else
-			n = sscanf(line, "A\t%63[^\t]\t%63[^\t]\t%63[^\n]",
-				   name, key, val);
-		if (n != 3)
-			continue;
-		if (tag == 'L') {
-			/* key = trigger, val = brightness */
-			if (strcmp(key, "none") != 0) {
-				(void)snprintf(path, sizeof(path),
-					       "/sys/class/leds/%.60s/trigger", name);
-				agent_write_str_file(path, key);
-			}
-		} else {
-			bool is_devname = (strcmp(key, "device_name") == 0);
-
-			if (only_devname != is_devname)
-				continue;
-			(void)snprintf(path, sizeof(path),
-				       "/sys/class/leds/%.60s/%.60s", name, key);
-			agent_write_str_file(path, val);
-		}
-	}
-	fclose(fp);
-	return true;
-}
-
-static void agent_led_restore_brightness(const char *snap)
-{
-	FILE *fp = fopen(snap, "r");
-	char line[256];
-
-	if (!fp)
-		return;
-	while (fgets(line, sizeof(line), fp)) {
-		char name[64], trig[64], bright[64], path[192];
-
-		if (sscanf(line, "L\t%63[^\t]\t%63[^\t]\t%63[^\n]",
-			   name, trig, bright) != 3)
-			continue;
-		(void)snprintf(path, sizeof(path),
-			       "/sys/class/leds/%.60s/brightness", name);
-		agent_write_str_file(path, bright);
-	}
-	fclose(fp);
-}
-
-static void agent_led_restore_snapshot(const char *snap)
-{
-	/*
-	 * All triggers are currently "none" (apply_all/off or locate child).
-	 * Restore brightness first (writing brightness while a netdev trigger is
-	 * active resets the trigger to none on some kernels), then activate the
-	 * original triggers, then restore trigger attrs (device_name first, then
-	 * link/tx/rx/ports/...). Do not write brightness again afterwards.
-	 */
-	agent_led_restore_brightness(snap);
-	(void)agent_led_restore_pass(snap, 'L', false);
-	(void)agent_led_restore_pass(snap, 'A', true);
-	(void)agent_led_restore_pass(snap, 'A', false);
-}
-
-static void agent_led_locate_child(const char *snap, unsigned int secs)
-{
-	unsigned int cycles = secs * 4U;
-	unsigned int i;
-	bool on = true;
-
-	agent_close_inherited_fds();
-	setsid();
-	if (cycles < 4U)
-		cycles = 4U;
-	for (i = 0U; i < cycles; ++i) {
-		agent_led_apply_all(on);
-		on = !on;
-		usleep(250000U);
-	}
-	agent_led_restore_snapshot(snap);
-	(void)unlink(snap);
-	_exit(0);
-}
-
-static zmesh_err_t agent_led_ctrl(const struct zmesh_agent_ctx *ag, uint8_t mode,
-				  uint16_t secs, char *log, size_t log_sz)
-{
-	char snap[128], pidp[128], pidbuf[32];
-	pid_t pid;
-
-	if (!agent_has_panel_leds()) {
-		if (log && log_sz)
-			(void)snprintf(log, log_sz, "led: no panel leds");
-		return ZMESH_ERR_UNSUPPORTED;
-	}
-	(void)snprintf(snap, sizeof(snap), "%s/led-snap", ag->work_dir);
-	(void)snprintf(pidp, sizeof(pidp), "%s/led-locate.pid", ag->work_dir);
-	if (agent_read_str_file(pidp, pidbuf, sizeof(pidbuf))) {
-		pid_t old = (pid_t)strtol(pidbuf, NULL, 10);
-		if (old > 1)
-			(void)kill(old, SIGTERM);
-		(void)unlink(pidp);
-	}
-	if (mode == 2U) {
-		agent_led_snapshot_capture(snap);
-		if (secs == 0U)
-			secs = 8U;
-		if (secs > 60U)
-			secs = 60U;
-		pid = fork();
-		if (pid == 0)
-			agent_led_locate_child(snap, secs);
-		if (pid > 0) {
-			char pb[24];
-			(void)snprintf(pb, sizeof(pb), "%ld\n", (long)pid);
-			agent_write_str_file(pidp, pb);
-			if (log && log_sz)
-				(void)snprintf(log, log_sz, "led: locate blink %us", (unsigned)secs);
-			return ZMESH_OK;
-		}
-		return ZMESH_ERR_IO;
-	}
-	if (mode == 1U) {
-		if (access(snap, F_OK) == 0) {
-			agent_led_restore_snapshot(snap);
-			(void)unlink(snap);
-		} else {
-			agent_led_apply_all(true);
-		}
-	} else {
-		agent_led_snapshot_capture(snap);
-		agent_led_apply_all(false);
-	}
-	if (log && log_sz)
-		(void)snprintf(log, log_sz, "led: %s", (mode == 1U) ? "on" : "off");
-	return ZMESH_OK;
-}
-
-static int agent_run_exec_wait(char *const argv[])
-{
-	pid_t pid;
-	int st;
-
-	pid = fork();
-	if (pid < 0)
-		return -1;
-	if (pid == 0) {
-		int fd = open("/dev/null", O_RDWR);
-		if (fd >= 0) {
-			(void)dup2(fd, STDIN_FILENO);
-			(void)dup2(fd, STDOUT_FILENO);
-			(void)dup2(fd, STDERR_FILENO);
-			if (fd > 2)
-				(void)close(fd);
-		}
-		agent_close_inherited_fds();
-		execvp(argv[0], argv);
-		_exit(127);
-	}
-	while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
-		;
-	if (WIFEXITED(st))
-		return WEXITSTATUS(st);
-	return 1;
-}
-
-static void agent_reboot_node(uint8_t delay_sec)
-{
-	pid_t pid;
-
-	sync();
-	pid = fork();
-	if (pid != 0)
-		return;
-	agent_close_inherited_fds();
-	setsid();
-	sleep(delay_sec ? delay_sec : 1U);
-	if (access("/sbin/reboot", X_OK) == 0)
-		execl("/sbin/reboot", "reboot", (char *)NULL);
-	execl("/bin/busybox", "busybox", "reboot", (char *)NULL);
-	_exit(127);
-}
-
-static bool agent_sha256_file(const char *path, uint8_t out[32])
-{
-	struct zmesh_hash256_state hs;
-	uint8_t buf[512];
-	FILE *fp;
-	size_t n;
-
-	fp = fopen(path, "rb");
-	if (!fp)
-		return false;
-	zmesh_hash256_reset(&hs);
-	while ((n = fread(buf, 1U, sizeof(buf), fp)) > 0U)
-		zmesh_hash256_feed(&hs, buf, n);
-	fclose(fp);
-	zmesh_hash256_finish(&hs, out);
-	return true;
-}
-
-static void agent_fw_set_state(struct zmesh_agent_ctx *ag, uint8_t stage,
-			       uint8_t err, const char *msg)
-{
-	ag->upgrade_stage = stage;
-	ag->upgrade_err = err;
-	ag->upgrade_stage_ms = zmesh_mono_ms();
-	(void)snprintf(ag->upgrade_msg, sizeof(ag->upgrade_msg), "%s",
-		       msg ? msg : "");
-}
-
-static bool agent_url_safe_http(const char *url)
-{
-	size_t i;
-
-	if (!url || strncmp(url, "http://", 7U) != 0 || url[7] == '\0')
-		return false;
-	for (i = 0U; url[i] != '\0'; ++i) {
-		unsigned char c = (unsigned char)url[i];
-		if (c <= 0x20U || c >= 0x7FU)
-			return false;
-	}
-	return true;
-}
-
-static bool agent_fw_upgrade_start(struct zmesh_agent_ctx *ag, uint8_t keep_cfg,
-				   uint32_t size, const uint8_t sha[32],
-				   const char *url)
-{
-	char dst[160];
-	struct stat st;
-	struct statvfs vfs;
-	uint8_t digest[32];
-	uint64_t now_ms = zmesh_mono_ms();
-	int rc;
-
-	if (ag->upgrade_stage == 3U &&
-	    now_ms >= ag->upgrade_stage_ms &&
-	    now_ms - ag->upgrade_stage_ms < 180000ULL)
-		return false;
-	if (size < 65536U || size > 100663296U || !agent_url_safe_http(url)) {
-		agent_fw_set_state(ag, 4U, 3U, "invalid upgrade parameters");
-		return true;
-	}
-	if (statvfs(ag->work_dir, &vfs) == 0) {
-		uint64_t avail = (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
-		if (avail < (uint64_t)size + 1048576ULL) {
-			agent_fw_set_state(ag, 4U, 2U, "insufficient tmpfs space");
-			return true;
-		}
-	}
-	(void)snprintf(dst, sizeof(dst), "%s/fw.bin", ag->work_dir);
-	(void)unlink(dst);
-	agent_fw_set_state(ag, 1U, 0U, "downloading firmware");
-	if (access("/usr/bin/wget", X_OK) == 0) {
-		char *av[8] = { "/usr/bin/wget", "-T", "30", "-q", "-O", dst,
-				(char *)url, NULL };
-		rc = agent_run_exec_wait(av);
-	} else if (access("/usr/bin/uclient-fetch", X_OK) == 0) {
-		char *av[9] = { "/usr/bin/uclient-fetch", "-T", "30", "-q", "-O", dst,
-				(char *)url, NULL };
-		rc = agent_run_exec_wait(av);
-	} else {
-		char *av[11] = { "/usr/bin/curl", "-fsSL", "--connect-timeout", "15",
-				 "--max-time", "120", "-o", dst, (char *)url, NULL };
-		rc = agent_run_exec_wait(av);
-	}
-	if (rc != 0 || stat(dst, &st) != 0 || st.st_size < 0 ||
-	    (uint32_t)st.st_size != size) {
-		(void)unlink(dst);
-		agent_fw_set_state(ag, 4U, (rc != 0) ? 2U : 3U,
-				   (rc != 0) ? "download failed" : "size mismatch");
-		return true;
-	}
-	agent_fw_set_state(ag, 2U, 0U, "verifying firmware");
-	if (!agent_sha256_file(dst, digest) || memcmp(digest, sha, 32U) != 0) {
-		(void)unlink(dst);
-		agent_fw_set_state(ag, 4U, 4U, "sha256 mismatch");
-		return true;
-	}
-	{
-		char *tav[4] = { "/sbin/sysupgrade", "-T", dst, NULL };
-		rc = agent_run_exec_wait(tav);
-	}
-	if (rc != 0) {
-		(void)unlink(dst);
-		agent_fw_set_state(ag, 4U, 5U, "sysupgrade -T rejected image");
-		return true;
-	}
-	agent_fw_set_state(ag, 3U, 0U, "flashing firmware");
-	{
-		pid_t pid = fork();
-		if (pid == 0) {
-			agent_close_inherited_fds();
-			setsid();
-			sleep(2);
-			if (keep_cfg)
-				execl("/sbin/sysupgrade", "sysupgrade", dst, (char *)NULL);
-			else
-				execl("/sbin/sysupgrade", "sysupgrade", "-n", dst, (char *)NULL);
-			_exit(127);
-		}
-		if (pid < 0)
-			agent_fw_set_state(ag, 4U, 6U, "failed to spawn sysupgrade");
-	}
-	return true;
 }
 
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
-static int handle_node_cmd(struct zmesh_agent_ctx *ag, const uint8_t src_mac[6],
-			   const struct zmesh_cmdu_hdr *hdr,
-			   const struct zmesh_tlv_index *tlvs,
-			   uint8_t *reply_buf, size_t reply_cap, size_t *reply_len)
+static zmesh_err_t handle_ext_intent_delta(struct zmesh_agent_ctx *ag,
+					   const struct zmesh_cmdu_hdr *hdr,
+					   const struct zmesh_tlv_index *tlvs,
+					   const uint8_t *p_int, size_t int_len,
+					   bool has_2pc, const struct zmesh_ext_2pc_msg *tpc,
+					   uint8_t *reply_buf, size_t reply_cap,
+					   size_t *reply_len)
 {
-	const uint8_t *p;
-	size_t plen = 0U;
+	struct zmesh_intent_ir intent;
+	struct zmesh_radio_cfg_set rcfg;
+	struct zmesh_cmdu_writer w;
+	struct zmesh_ext_2pc_msg ack;
+	const uint8_t *p_ft;
+	size_t ft_len = 0U;
+	struct zmesh_ext_ft_config_msg ftc;
 	char log_buf[96];
+	zmesh_err_t arc;
 
-	if (!ag || !tlvs || !hdr)
-		return 0;
-	p = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_LED_CTRL, NULL, &plen);
-	if (p) {
-		uint8_t mode = 0U;
-		uint16_t secs = 0U;
-		zmesh_err_t rc;
-		if (!ag->controller_pinned ||
-		    memcmp(src_mac, ag->controller_mac, 6U) != 0)
-			return -1;
-		log_buf[0] = '\0';
-		if (zmesh_ext_parse_led_ctrl(p, plen, &mode, &secs))
-			rc = agent_led_ctrl(ag, mode, secs, log_buf, sizeof(log_buf));
-		else
-			rc = ZMESH_ERR_INVAL;
-		if (log_buf[0])
-			(void)snprintf(ag->last_log, sizeof(ag->last_log), "%s", log_buf);
-		if (rc == ZMESH_ERR_INVAL)
-			return -2;
-		if (reply_buf && reply_cap >= 32U &&
-		    zmesh_1905_build_ack(reply_buf, reply_cap, reply_len, hdr->mid) == ZMESH_OK)
-			ag->tx_frames++;
-		return 1;
+	if (zmesh_ext_parse_intent(p_int, int_len, &intent) != ZMESH_OK)
+		return ZMESH_ERR_PARSE;
+
+	p_ft = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_FT_CONFIG, NULL, &ft_len);
+	if (p_ft && zmesh_ext_parse_ft_config(p_ft, ft_len, &ftc) == ZMESH_OK) {
+		intent.roam_11r = ftc.enable;
+		intent.mdid     = ftc.mdid;
+	} else if (intent.mdid == 0U) {
+		intent.mdid = 0x5A4DU;
 	}
-	p = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_NODE_REBOOT, NULL, &plen);
-	if (p) {
-		uint8_t delay = 1U;
-		if (!ag->controller_pinned ||
-		    memcmp(src_mac, ag->controller_mac, 6U) != 0)
-			return -1;
-		(void)zmesh_ext_parse_node_reboot(p, plen, &delay);
-		(void)snprintf(ag->last_log, sizeof(ag->last_log),
-			       "node reboot in %us", (unsigned)(delay ? delay : 1U));
-		if (reply_buf && reply_cap >= 32U &&
-		    zmesh_1905_build_ack(reply_buf, reply_cap, reply_len, hdr->mid) == ZMESH_OK)
-			ag->tx_frames++;
-		agent_reboot_node(delay);
-		return 1;
+
+	confirm_pending(ag);
+	if (has_2pc && tpc && tpc->phase == ZMESH_2PC_PREPARE) {
+		ag->pending_2pc_armed    = true;
+		ag->pending_tx_id        = intent.tx_id;
+		ag->pending_deadline_sec = tpc->deadline_sec ? tpc->deadline_sec : 45U;
+		ag->pending_armed_ms     = zmesh_mono_ms();
 	}
-	p = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_FW_UPGRADE, NULL, &plen);
-	if (p) {
-		uint8_t keep = 1U, stage, err;
-		uint32_t size = 0U;
-		uint8_t sha[32];
-		char url[192] = "";
-		const char *reply_msg;
-		if (!ag->controller_pinned ||
-		    memcmp(src_mac, ag->controller_mac, 6U) != 0)
-			return -1;
-		if (zmesh_ext_parse_fw_upgrade(p, plen, &keep, &size, sha,
-					       url, sizeof(url)) != ZMESH_OK) {
-			agent_fw_set_state(ag, 4U, 3U, "invalid fw upgrade payload");
-			stage = ag->upgrade_stage;
-			err = ag->upgrade_err;
-			reply_msg = ag->upgrade_msg;
-		} else if (!agent_fw_upgrade_start(ag, keep, size, sha, url)) {
-			stage = 4U;
-			err = 7U;
-			reply_msg = "upgrade already in progress";
-		} else {
-			stage = ag->upgrade_stage;
-			err = ag->upgrade_err;
-			reply_msg = ag->upgrade_msg;
+
+	log_buf[0] = '\0';
+	rcfg = ag->current_intent.radio_cfg;
+	if (intent.n_band_creds > 0U) {
+		uint8_t b;
+
+		arc = ZMESH_OK;
+		for (b = 0U; b < intent.n_band_creds; ++b) {
+			zmesh_err_t barc = apply_ext_band_intent(ag, &intent, b,
+								 &rcfg, log_buf,
+								 sizeof(log_buf));
+			if (barc != ZMESH_OK)
+				arc = barc;
 		}
-		(void)snprintf(ag->last_log, sizeof(ag->last_log),
-			       "fw upgrade stage=%u err=%u %s",
-			       (unsigned)stage, (unsigned)err, reply_msg);
-		if (reply_buf && reply_cap >= 128U) {
-			struct zmesh_cmdu_writer w;
-			zmesh_cmdu_init(&w, reply_buf, reply_cap,
-					ZMESH_CMDU_VENDOR_SPECIFIC, hdr->mid,
-					ZMESH_1905_FLAG_LAST_FRAG);
-			(void)zmesh_ext_put_fw_status(&w, stage, err,
-						      reply_msg, 0U);
-			if (zmesh_cmdu_finish(&w, reply_len) == ZMESH_OK)
-				ag->tx_frames++;
-		}
-		return 1;
+	} else {
+		record_applied_intent(ag, &intent);
+		ag->current_intent.radio_cfg = rcfg; /* not in it, may still wait */
+		arc = zmesh_agent_apply_intent(ag, &intent, log_buf, sizeof(log_buf));
 	}
-	return 0;
+	if (arc != ZMESH_OK)
+		ag->pending_2pc_armed = false;
+
+	memset(&ack, 0, sizeof(ack));
+	ack.tx_id        = intent.tx_id;
+	ack.phase        = (arc == ZMESH_OK) ? ZMESH_2PC_ACK : ZMESH_2PC_NACK;
+	ack.err_code     = (arc == ZMESH_OK) ? 0U : 1U;
+	ack.deadline_sec = ag->pending_deadline_sec;
+	if (reply_buf && reply_cap >= 64U) {
+		zmesh_cmdu_init(&w, reply_buf, reply_cap, ZMESH_CMDU_VENDOR_SPECIFIC,
+				hdr->mid, ZMESH_1905_FLAG_LAST_FRAG);
+		(void)zmesh_ext_put_2pc(&w, &ack, 0U);
+		if (zmesh_cmdu_finish(&w, reply_len) == ZMESH_OK)
+			ag->tx_frames++;
+	}
+	return ZMESH_OK;
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -1486,14 +1132,12 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 {
 	const uint8_t *p_int, *p_2pc, *p_roam, *p_rej;
 	size_t int_len = 0U, tpc_len = 0U, roam_len = 0U, rej_len = 0U;
-	struct zmesh_intent_ir intent;
 	struct zmesh_ext_2pc_msg tpc;
 	struct zmesh_roam_req_ir roam;
 	bool has_2pc = false;
-	char log_buf[128];
+	char log_buf[96];
 
-	/* Controller refused our WSC M1: surface the reason in status.json
-	 * and last_log so the user knows to open pairing on the controller. */
+	/* Controller refused our WSC M1 (OS v1.1 SubType 0x0D) */
 	p_rej = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_WSC_REJECT, NULL, &rej_len);
 	if (p_rej && rej_len >= 2U) {
 		if (!ag->controller_pinned ||
@@ -1503,7 +1147,7 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 			ag->pairing_required = (p_rej[0] == 1U);
 			(void)snprintf(ag->last_reject, sizeof(ag->last_reject), "%s", rs);
 			(void)snprintf(ag->last_log, sizeof(ag->last_log),
-				       "controller rejected WSC M1: %s%s (open pairing on controller)",
+				       "controller rejected WSC M1: %s%s",
 				       rs, p_rej[1] ? ", wps_gate_1905=1" : "");
 		}
 		return ZMESH_OK;
@@ -1518,11 +1162,13 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 			return vrc;
 		ag->last_ext_seq = new_seq;
 		note_controller_alive(ag, src_mac, zmesh_mono_ms());
-	} else if (ag->controller_pinned &&
+	} else if (!ag->controller_pinned ||
 		   memcmp(src_mac, ag->controller_mac, 6U) != 0) {
+		/* Without a controller nobody may change the Wi-Fi of this unit */
 		return ZMESH_ERR_AUTH;
 	}
 
+	/* OS v1.1 LED_CTRL (0x0E) / NODE_REBOOT (0x0F) / FW_UPGRADE (0x10) */
 	{
 		int hrc = handle_node_cmd(ag, src_mac, hdr, tlvs,
 					  reply_buf, reply_cap, reply_len);
@@ -1540,88 +1186,21 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 		has_2pc = true;
 
 	p_int = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_INTENT_DELTA, NULL, &int_len);
-	if (p_int && zmesh_ext_parse_intent(p_int, int_len, &intent) == ZMESH_OK) {
-		zmesh_err_t arc;
-		struct zmesh_cmdu_writer w;
-		struct zmesh_ext_2pc_msg ack;
-		const uint8_t *p_ft;
-		size_t ft_len = 0U;
-		struct zmesh_ext_ft_config_msg ftc;
-
-		p_ft = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_FT_CONFIG, NULL, &ft_len);
-		if (p_ft && zmesh_ext_parse_ft_config(p_ft, ft_len, &ftc) == ZMESH_OK) {
-			intent.roam_11r = ftc.enable;
-			intent.mdid     = ftc.mdid;
-		} else if (intent.mdid == 0U) {
-			intent.mdid = 0x5A4DU;
-		}
-
-		if (has_2pc && tpc.phase == ZMESH_2PC_PREPARE) {
-			ag->pending_2pc_armed    = true;
-			ag->pending_tx_id        = intent.tx_id;
-			ag->pending_deadline_sec = tpc.deadline_sec ? tpc.deadline_sec : 45U;
-			ag->pending_armed_ms     = zmesh_mono_ms();
-		}
-
-		log_buf[0] = '\0';
-		if (intent.n_band_creds > 0U) {
-			/* Split-band intent: apply each per-band credential
-			 * block only to its own radio so a band-specific
-			 * 5 GHz SSID/PSK is not smeared over 2.4 GHz (and
-			 * vice versa). */
-			uint8_t b;
-
-			arc = ZMESH_OK;
-			for (b = 0U; b < intent.n_band_creds; ++b) {
-				zmesh_err_t barc = apply_ext_band_intent(ag, &intent, b,
-									log_buf, sizeof(log_buf));
-				if (barc != ZMESH_OK)
-					arc = barc;
-			}
-		} else {
-			record_applied_intent(ag, &intent);
-			arc = zmesh_agent_apply_intent(ag, &intent, log_buf, sizeof(log_buf));
-		}
-		if (arc != ZMESH_OK)
-			ag->pending_2pc_armed = false;
-
-		memset(&ack, 0, sizeof(ack));
-		ack.tx_id        = intent.tx_id;
-		ack.phase        = (arc == ZMESH_OK) ? ZMESH_2PC_ACK : ZMESH_2PC_NACK;
-		ack.err_code     = (arc == ZMESH_OK) ? 0U : 1U;
-		ack.deadline_sec = ag->pending_deadline_sec;
-		if (reply_buf && reply_cap >= 64U) {
-			zmesh_cmdu_init(&w, reply_buf, reply_cap, ZMESH_CMDU_VENDOR_SPECIFIC,
-					hdr->mid, ZMESH_1905_FLAG_LAST_FRAG);
-			(void)zmesh_ext_put_2pc(&w, &ack, 0U);
-			if (zmesh_cmdu_finish(&w, reply_len) == ZMESH_OK)
-				ag->tx_frames++;
-		}
-		return ZMESH_OK;
+	if (p_int) {
+		zmesh_err_t irc = handle_ext_intent_delta(ag, hdr, tlvs, p_int, int_len,
+							  has_2pc, has_2pc ? &tpc : NULL,
+							  reply_buf, reply_cap, reply_len);
+		if (irc == ZMESH_OK)
+			return ZMESH_OK;
 	}
 
-	if (has_2pc) {
+	if (has_2pc && (tpc.phase == ZMESH_2PC_ROLLBACK || tpc.phase == ZMESH_2PC_COMMIT)) {
 		log_buf[0] = '\0';
 		if (tpc.phase == ZMESH_2PC_ROLLBACK)
 			(void)zmesh_agent_rollback(ag, tpc.tx_id, log_buf, sizeof(log_buf));
-		else if (tpc.phase == ZMESH_2PC_COMMIT)
+		else
 			(void)zmesh_agent_confirm_2pc(ag, tpc.tx_id, log_buf, sizeof(log_buf));
 		return ZMESH_OK;
-	}
-
-	{
-		const uint8_t *p_rcfg;
-		size_t rcfg_len = 0U;
-		struct zmesh_ext_radio_cfg_msg rcfg;
-
-		p_rcfg = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_RADIO_CFG, NULL,
-					     &rcfg_len);
-		if (p_rcfg && zmesh_ext_parse_radio_cfg(p_rcfg, rcfg_len, &rcfg) == ZMESH_OK) {
-			log_buf[0] = '\0';
-			(void)zmesh_agent_apply_radio_cfg(ag, &rcfg, log_buf,
-							  sizeof(log_buf));
-			return ZMESH_OK;
-		}
 	}
 
 	p_roam = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_ROAM_STEER, NULL, &roam_len);
@@ -1629,35 +1208,6 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 		log_buf[0] = '\0';
 		(void)zmesh_agent_dispatch_btm(ag, &roam, log_buf, sizeof(log_buf));
 		return ZMESH_OK;
-	}
-
-	{
-		const uint8_t *p_bq;
-		size_t bq_len = 0U;
-		struct zmesh_beacon_req_ir breq;
-
-		p_bq = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_BEACON_REQ, NULL, &bq_len);
-		if (p_bq && zmesh_ext_parse_beacon_req(p_bq, bq_len, &breq) == ZMESH_OK) {
-			const struct zmesh_agent_backend_ops *ops = active_ops(ag);
-			struct zmesh_beacon_rep_ir brep;
-			memset(&brep, 0, sizeof(brep));
-			if (ops && ops->req_beacon) {
-				log_buf[0] = '\0';
-				(void)ops->req_beacon(&breq, &brep, log_buf, sizeof(log_buf));
-				if (log_buf[0])
-					(void)snprintf(ag->last_log, sizeof(ag->last_log), "%s", log_buf);
-			}
-			if (brep.count > 0U && reply_buf && reply_cap >= 128U && reply_len) {
-				struct zmesh_cmdu_writer rw;
-				zmesh_cmdu_init(&rw, reply_buf, reply_cap,
-						ZMESH_CMDU_VENDOR_SPECIFIC,
-						hdr->mid, ZMESH_1905_FLAG_LAST_FRAG);
-				if (zmesh_ext_put_beacon_rep(&rw, &brep, 0U) == ZMESH_OK &&
-				    zmesh_cmdu_finish(&rw, reply_len) == ZMESH_OK)
-					ag->tx_frames++;
-			}
-			return ZMESH_OK;
-		}
 	}
 
 	{
@@ -1753,12 +1303,7 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 				    ag->band_intents[b].mdid != ftc.mdid)
 					changed = true;
 			}
-			if (ag->pending_2pc_armed) {
-				char old_cbuf[64] = "";
-				(void)zmesh_agent_confirm_2pc(ag, ag->pending_tx_id,
-							      old_cbuf, sizeof(old_cbuf));
-				ag->pending_2pc_armed = false;
-			}
+			confirm_pending(ag);
 			ag->current_intent.roam_11r = ftc.enable;
 			ag->current_intent.mdid     = ftc.mdid;
 			for (b = 0U; b < 3U; ++b) {
@@ -1800,6 +1345,178 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 				ag->config_due     = was_due;
 			}
 			return ZMESH_OK;
+		}
+	}
+
+	/* OS v1.1 SubType 0x0C (direct RADIO_CFG) & 0x12/0x13 (802.11k BEACON_REQ/REP) */
+	{
+		const uint8_t *p_rcfg;
+		size_t rcfg_len = 0U;
+		struct zmesh_ext_radio_cfg_msg rcfg;
+
+		p_rcfg = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_RADIO_CFG, NULL, &rcfg_len);
+		if (p_rcfg && zmesh_ext_parse_radio_cfg(p_rcfg, rcfg_len, &rcfg) == ZMESH_OK) {
+			log_buf[0] = '\0';
+			(void)zmesh_agent_apply_ext_radio_cfg(ag, &rcfg, log_buf, sizeof(log_buf));
+			return ZMESH_OK;
+		}
+	}
+	{
+		const uint8_t *p_bq;
+		size_t bq_len = 0U;
+		struct zmesh_beacon_req_ir breq;
+
+		p_bq = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_BEACON_REQ, NULL, &bq_len);
+		if (p_bq && zmesh_ext_parse_beacon_req(p_bq, bq_len, &breq) == ZMESH_OK) {
+			const struct zmesh_agent_backend_ops *bops = active_ops(ag);
+			struct zmesh_beacon_rep_ir brep;
+			memset(&brep, 0, sizeof(brep));
+			if (bops && bops->req_beacon) {
+				log_buf[0] = '\0';
+				(void)bops->req_beacon(&breq, &brep, log_buf, sizeof(log_buf));
+				if (log_buf[0])
+					(void)snprintf(ag->last_log, sizeof(ag->last_log),
+						       "%s", log_buf);
+			}
+			if (brep.count > 0U && reply_buf && reply_cap >= 128U && reply_len) {
+				struct zmesh_cmdu_writer rw;
+				zmesh_cmdu_init(&rw, reply_buf, reply_cap,
+						ZMESH_CMDU_VENDOR_SPECIFIC,
+						hdr->mid, ZMESH_1905_FLAG_LAST_FRAG);
+				if (zmesh_ext_put_beacon_rep(&rw, &brep, 0U) == ZMESH_OK &&
+				    zmesh_cmdu_finish(&rw, reply_len) == ZMESH_OK)
+					ag->tx_frames++;
+			}
+			return ZMESH_OK;
+		}
+	}
+
+	/* v3.1 M0/M3: Handle ZMesh-Ext SubTypes 0x19..0x1F and AC SubTypes 0x14..0x16 */
+	{
+		const struct zmesh_agent_backend_ops *ops = active_ops(ag);
+		const uint8_t *p;
+		size_t plen = 0U;
+		bool handled = false;
+		uint32_t ack_tx = has_2pc ? tpc.tx_id : 0U;
+		zmesh_err_t xrc = ZMESH_ERR_UNSUPPORTED;
+
+		p = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_RADIO_CTRL, NULL, &plen);
+		if (p) {
+			struct zmesh_ext_radio_ctrl_msg rcm;
+			if (zmesh_ext_parse_radio_ctrl(p, plen, &rcm) == ZMESH_OK) {
+				ack_tx = rcm.tx_id;
+				log_buf[0] = '\0';
+				xrc = zmesh_agent_apply_radio_cfg(ag, rcm.band, rcm.channel,
+								  rcm.txpower_dbm, rcm.htmode,
+								  rcm.disabled, log_buf,
+								  sizeof(log_buf));
+				handled = true;
+			}
+		}
+		p = !handled ? zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_BSTA_CFG, NULL, &plen) : NULL;
+		if (p) {
+			struct zmesh_ext_bsta_cfg_msg bcm;
+			if (zmesh_ext_parse_bsta_cfg(p, plen, &bcm) == ZMESH_OK) {
+				ack_tx = bcm.tx_id;
+				log_buf[0] = '\0';
+				if (bcm.ssid[0])
+					xrc = zmesh_agent_setup_bsta(ag, bcm.band, bcm.ssid,
+								     bcm.passphrase, bcm.akm_mask,
+								     bcm.target_bssid, bcm.channel,
+								     log_buf, sizeof(log_buf));
+				else
+					xrc = zmesh_agent_set_bsta_enabled(ag, bcm.enable,
+									   log_buf, sizeof(log_buf));
+				handled = true;
+			}
+		}
+		p = !handled ? zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_LED_CTRL_V2, NULL, &plen) : NULL;
+		if (p) {
+			struct zmesh_ext_led_ctrl_msg lcm;
+			if (zmesh_ext_parse_led_ctrl_v2(p, plen, &lcm) == ZMESH_OK) {
+				log_buf[0] = '\0';
+				xrc = zmesh_agent_set_led(ag, lcm.mode, lcm.duration_sec,
+							  log_buf, sizeof(log_buf));
+				handled = true;
+			}
+		}
+		p = !handled ? zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_NODE_CTRL, NULL, &plen) : NULL;
+		if (p) {
+			struct zmesh_ext_node_ctrl_msg ncm;
+			if (zmesh_ext_parse_node_ctrl(p, plen, &ncm) == ZMESH_OK) {
+				ack_tx = ncm.tx_id;
+				log_buf[0] = '\0';
+				if (ncm.cmd == ZMESH_NODE_CMD_ADOPT_WAN)
+					xrc = zmesh_agent_adopt_wan_bridge(ag, ncm.arg1,
+									   ncm.deadman_sec,
+									   log_buf, sizeof(log_buf));
+				else
+					xrc = zmesh_agent_exec_node_ctrl(ag, ncm.cmd, ncm.arg1,
+									 ncm.arg2, log_buf,
+									 sizeof(log_buf));
+				handled = true;
+			}
+		}
+		p = !handled ? zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_AC_VAP_PLAN, NULL, &plen) : NULL;
+		if (p) {
+			static struct zmesh_ext_ac_vap_plan_msg g_rx_vap_plan;
+			if (zmesh_ext_parse_ac_vap_plan(p, plen, &g_rx_vap_plan) == ZMESH_OK) {
+				ack_tx = g_rx_vap_plan.tx_id;
+				log_buf[0] = '\0';
+				xrc = (ops && ops->apply_ac_vap_plan) ?
+				      ops->apply_ac_vap_plan(&g_rx_vap_plan, log_buf, sizeof(log_buf)) :
+				      ZMESH_ERR_UNSUPPORTED;
+				zmesh_wipe_secret(&g_rx_vap_plan, sizeof(g_rx_vap_plan));
+				handled = true;
+			}
+		}
+		p = !handled ? zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_AC_PORT_VLAN, NULL, &plen) : NULL;
+		if (p) {
+			static struct zmesh_ext_ac_port_vlan_msg g_rx_port_vlan;
+			if (zmesh_ext_parse_ac_port_vlan(p, plen, &g_rx_port_vlan) == ZMESH_OK) {
+				ack_tx = g_rx_port_vlan.tx_id;
+				log_buf[0] = '\0';
+				xrc = (ops && ops->apply_ac_port_vlan) ?
+				      ops->apply_ac_port_vlan(src_mac, &g_rx_port_vlan,
+							      log_buf, sizeof(log_buf)) :
+				      ZMESH_ERR_UNSUPPORTED;
+				handled = true;
+			}
+		}
+		p = !handled ? zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_AC_QOS_LIMIT, NULL, &plen) : NULL;
+		if (p) {
+			struct zmesh_ext_ac_qos_limit_msg qm;
+			if (zmesh_ext_parse_ac_qos_limit(p, plen, &qm) == ZMESH_OK) {
+				ack_tx = qm.tx_id;
+				log_buf[0] = '\0';
+				xrc = (ops && ops->apply_ac_qos_limit) ?
+				      ops->apply_ac_qos_limit(&qm, log_buf, sizeof(log_buf)) :
+				      ZMESH_ERR_UNSUPPORTED;
+				handled = true;
+			}
+		}
+		if (handled) {
+			if (has_2pc && tpc.phase == ZMESH_2PC_PREPARE && xrc == ZMESH_OK) {
+				confirm_pending(ag);
+				ag->pending_2pc_armed    = true;
+				ag->pending_tx_id        = ack_tx;
+				ag->pending_deadline_sec = tpc.deadline_sec ? tpc.deadline_sec : 60U;
+				ag->pending_armed_ms     = zmesh_mono_ms();
+			}
+			if ((has_2pc || ack_tx != 0U) && reply_buf && reply_cap >= 64U) {
+				struct zmesh_cmdu_writer w;
+				struct zmesh_ext_2pc_msg ack;
+				memset(&ack, 0, sizeof(ack));
+				ack.tx_id        = ack_tx;
+				ack.phase        = (xrc == ZMESH_OK) ? ZMESH_2PC_ACK : ZMESH_2PC_NACK;
+				ack.err_code     = (xrc == ZMESH_OK) ? 0U : 1U;
+				ack.deadline_sec = ag->pending_deadline_sec;
+				zmesh_cmdu_init(&w, reply_buf, reply_cap, ZMESH_CMDU_VENDOR_SPECIFIC,
+						hdr->mid, ZMESH_1905_FLAG_LAST_FRAG);
+				(void)zmesh_ext_put_2pc(&w, &ack, 0U);
+				if (zmesh_cmdu_finish(&w, reply_len) == ZMESH_OK)
+					ag->tx_frames++;
+			}
 		}
 	}
 
@@ -1917,6 +1634,8 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 
 		if (!reply_buf || reply_cap == 0U)
 			return ZMESH_OK;
+		if (reply_cap > ZMESH_1905_MTU)
+			reply_cap = ZMESH_1905_MTU;
 		(void)zmesh_agent_refresh_telemetry(ag);
 		fill_local_ext_caps(ag, &ext);
 		fill_local_telemetry(ag, &tel);
@@ -1931,6 +1650,24 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 		if (rc == ZMESH_OK && (ag->port_count > 0U || ag->gpon_sn[0] != '\0') && reply_len)
 			(void)zmesh_1905_append_port_state(reply_buf, reply_cap, reply_len,
 							   ag->ports, ag->port_count, ag->gpon_sn);
+		if (rc == ZMESH_OK && send_tel && reply_len && *reply_len >= 11U) {
+			const struct zmesh_agent_backend_ops *ops = active_ops(ag);
+			struct zmesh_ext_node_telem_msg nt;
+			if (ops && ops->collect_node_telem &&
+			    ops->collect_node_telem(&nt) == ZMESH_OK) {
+				struct zmesh_cmdu_writer tw;
+				size_t cur = *reply_len;
+				if (reply_buf[cur - 3U] == 0U && reply_buf[cur - 2U] == 0U &&
+				    reply_buf[cur - 1U] == 0U)
+					cur -= 3U;
+				tw.buf = reply_buf;
+				tw.cap = reply_cap;
+				tw.len = cur;
+				tw.overflow = false;
+				if (zmesh_ext_put_node_telem(&tw, &nt, 0U) == ZMESH_OK)
+					(void)zmesh_cmdu_finish(&tw, reply_len);
+			}
+		}
 		if (rc == ZMESH_OK)
 			ag->tx_frames++;
 		return rc;
@@ -1951,6 +1688,7 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 			fill_local_ext_caps(ag, &ext);
 			zmesh_wsc_set_device_info(ag->vendor, ag->model, ag->gpon_sn);
 			rc = zmesh_wsc_build_m1_cmdu(&ag->wsc, ag->al_mac, ruid,
+						     ag->radio_count ? &ag->radios[0] : NULL,
 						     ++ag->mid_seq, &ext,
 						     reply_buf, reply_cap, reply_len);
 			if (rc == ZMESH_OK) {
@@ -1991,6 +1729,7 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 			fill_local_ext_caps(ag, &ext);
 			zmesh_wsc_set_device_info(ag->vendor, ag->model, ag->gpon_sn);
 			rc = zmesh_wsc_build_m1_cmdu(&ag->wsc, ag->al_mac, ruid,
+						     ag->radio_count ? &ag->radios[0] : NULL,
 						     ++ag->mid_seq, &ext,
 						     reply_buf, reply_cap, reply_len);
 			if (rc == ZMESH_OK) {
@@ -2008,12 +1747,15 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 
 #ifndef ZMESH_NO_WSC
 	if (hdr.msg_type == ZMESH_CMDU_AP_AUTOCFG_WSC) {
+		const struct zmesh_agent_backend_ops *ops = active_ops(ag);
 		struct zmesh_intent_ir intent;
 		char log_buf[128];
 		size_t ti, applied = 0U, found = 0U;
 		zmesh_err_t last_err = ZMESH_ERR_PARSE;
 		bool was_due = ag->config_due, retry = false;
 
+		memset(&ag->wsc.rcfg, 0, sizeof(ag->wsc.rcfg));
+		memset(&ag->wsc.acl, 0, sizeof(ag->wsc.acl));
 		for (ti = 0U; ti < tlvs->count; ++ti) {
 			if (tlvs->items[ti].type != ZMESH_TLV_WSC)
 				continue;
@@ -2028,12 +1770,15 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 				last_err = rc;
 				continue;
 			}
-			if (ag->configured) {
-				/* WSC M2 carries no 11r attribute; preserve known FT policy until 0x0B sync */
-				intent.roam_11r = ag->current_intent.roam_11r;
-				if (ag->current_intent.mdid != 0U)
-					intent.mdid = ag->current_intent.mdid;
+			if (applied == 0U) {
+				/* An authenticated M2 proves that the controller is still reached */
+				confirm_pending(ag);
+				if (!ag->configured && ops && ops->radio_cfg && ops->confirm_2pc)
+					(void)ops->confirm_2pc(0U, NULL, 0U); /* also from before a restart */
 			}
+			m2_roam_policy(ag, ops, &intent);
+			intent.radio_cfg = ag->wsc.rcfg;
+			intent.acl = ag->wsc.acl;
 			intent.tx_id = (uint32_t)(++ag->wsc_completed);
 			record_applied_intent(ag, &intent);
 			ag->wsc_inflight_until_ms = 0ULL;
@@ -2056,6 +1801,11 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 			}
 			applied++;
 		}
+		if (applied > 0U && ag->backhaul_capable) {
+			/* Every M2 carries them, unless there is nothing to use */
+			ag->backhaul     = ag->wsc.bh;
+			ag->backhaul_new = true;
+		}
 		/* One band done does not make up for another one that failed */
 		if (retry) {
 			if (!was_due)
@@ -2066,8 +1816,6 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 			return ZMESH_ERR_PARSE;
 		if (applied == 0U)
 			return last_err;
-		ag->pairing_required = false;
-		ag->last_reject[0] = '\0';
 		zmesh_wsc_session_clear(&ag->wsc);
 		return ZMESH_OK;
 	}
@@ -2115,7 +1863,7 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 		 * single STA; an absent or zero MAC answers for all STAs.
 		 */
 		const struct zmesh_tlv_span *qm = zmesh_tlv_find(tlvs,
-								  ZMESH_TLV_STA_MAC_ADDR);
+								 ZMESH_TLV_STA_MAC_ADDR);
 		struct zmesh_cmdu_writer w;
 		size_t i;
 
@@ -2156,13 +1904,20 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 	if (hdr.msg_type == ZMESH_CMDU_CLIENT_STEER_REQ) {
 		const struct zmesh_tlv_span *st = zmesh_tlv_find(tlvs, ZMESH_TLV_STEERING_REQ);
 		struct zmesh_roam_req_ir roam;
+		const uint8_t *p_roam;
+		size_t roam_len = 0U;
 		char log_buf[128];
 
 		if (!ag->controller_pinned ||
 		    memcmp(ag->controller_mac, src_mac, 6U) != 0)
 			return ZMESH_ERR_AUTH;
 
-		if (st && st->len >= 27U) {
+		/* zmeshd adds its candidate list; 0x9B has one target and no details */
+		p_roam = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_ROAM_STEER, NULL, &roam_len);
+		if (p_roam && zmesh_ext_parse_roam(p_roam, roam_len, &roam) == ZMESH_OK &&
+		    !zmesh_mac_is_zero(roam.sta_mac)) {
+			(void)zmesh_agent_dispatch_btm(ag, &roam, log_buf, sizeof(log_buf));
+		} else if (st && st->len >= 27U) {
 			memset(&roam, 0, sizeof(roam));
 			memcpy(roam.src_bssid, st->val, 6U);
 			roam.steer_flags = ((st->val[6] & 0x40U) != 0U) ?
@@ -2248,11 +2003,11 @@ size_t zmesh_agent_list_backends_json(const struct zmesh_agent_ctx *ag,
 size_t zmesh_agent_dump_status_json(const struct zmesh_agent_ctx *ag,
 				    char *out, size_t out_sz)
 {
-	char al_s[18], ctrl_s[18], elog[192], emod[96], erej[64], eup[32];
-	char efw[96], ecfw[96], eumsg[128];
-	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
+	const struct zmesh_agent_backend_ops *ops;
+	char al_s[18], ctrl_s[18], elog[192], emod[96];
+	char erej[64], eup[32] = "", efw[96], ecfw[96], eumsg[128];
+	const char *ustage = "idle";
 	uint8_t bh_tier = ZMESH_LINK_WIRED;
-	const char *ustage;
 	size_t pos = 0U, i;
 	int n;
 
@@ -2266,11 +2021,11 @@ size_t zmesh_agent_dump_status_json(const struct zmesh_agent_ctx *ag,
 	zmesh_json_escape(efw, sizeof(efw), ag->fw_ver);
 	zmesh_json_escape(ecfw, sizeof(ecfw), ag->controller_fw);
 	zmesh_json_escape(eumsg, sizeof(eumsg), ag->upgrade_msg);
-	ustage = (ag->upgrade_stage == 1U) ? "downloading" :
-		 (ag->upgrade_stage == 2U) ? "verifying" :
-		 (ag->upgrade_stage == 3U) ? "flashing" :
-		 (ag->upgrade_stage == 4U) ? "error" : "idle";
-	eup[0] = '\0';
+	if (ag->upgrade_stage == 1U) ustage = "downloading";
+	else if (ag->upgrade_stage == 2U) ustage = "verifying";
+	else if (ag->upgrade_stage == 3U) ustage = "flashing";
+	else if (ag->upgrade_stage == 4U) ustage = "error";
+	ops = active_ops(ag);
 	if (ops && ops->detect_backhaul) {
 		char up[16] = "";
 		bh_tier = (uint8_t)ops->detect_backhaul(

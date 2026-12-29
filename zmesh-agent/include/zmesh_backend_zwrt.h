@@ -26,6 +26,9 @@ void zmesh_zwrt_set_options(bool dry_run, uint16_t deadman_sec_override, const c
 /* Test/sandbox hook: override filesystem root ("" = live "/" root) */
 void zmesh_zwrt_set_root_prefix(const char *root_prefix);
 
+/* Wireless backhaul 5 GHz channel reservation (0 = none) */
+void zmesh_zwrt_reserve_uplink(uint8_t channel);
+
 #ifdef __cplusplus
 }
 #endif
