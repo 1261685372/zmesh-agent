@@ -41,6 +41,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static char g_root[160];
@@ -648,7 +649,10 @@ static void test_t3_miwifi_anti_hijack_takeover_2pc_and_restore(void)
 	zmesh_miwifi_set_options(false, 2U, "br-lan");
 	assert(zmesh_agent_adopt_wan_bridge(ag, "eth0", 2U, log_buf, sizeof(log_buf)) == ZMESH_OK);
 	assert(strstr(read_rel("/etc/config/xiaoqiang"), "zmesh_agent") != NULL);
-	(void)usleep(2600000U); /* Wait for detached setsid() watchdog */
+	{
+		struct timespec ts = { 2, 600000000L };
+		(void)nanosleep(&ts, NULL); /* Wait for detached setsid() watchdog */
+	}
 	assert(strcmp(read_rel("/etc/config/network"), orig_net) == 0);
 	assert(strcmp(read_rel("/etc/config/xiaoqiang"), orig_xq) == 0);
 	assert(strcmp(read_rel("/etc/config/port_service"), orig_ps) == 0);
